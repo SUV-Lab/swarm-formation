@@ -95,6 +95,7 @@ add_library(${PROJECT_NAME}_lib
   src/probability_heatmap.cpp
   src/ros_planning_visualization.cpp
   src/ros_planning_backend.cpp
+  src/terrain_only_backend.cpp
   src/ros_terrain_grid.cpp
   src/builtin_route_search.cpp
   src/ros_route_search.cpp
