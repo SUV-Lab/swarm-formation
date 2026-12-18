@@ -1,5 +1,6 @@
 // Public route-search replacement and admission contracts. Real-backend
 // integration uses a separately owned built-in searcher, not canned geometry.
+#include "empty_risk_fixture.hpp"
 #include <path_manager/route_search_backend.h>
 #include <path_manager/builtin_route_search.h>
 #include <path_manager/ros_route_search.h>
@@ -243,7 +244,7 @@ class RealWrapper final : public pm::RouteSearchBackend {
       case Mode::UNKNOWN_SECOND: if (p.identity.leg == 1) result.policy.knowledge = pm::RoutePolicyKnowledge::UNKNOWN; break;
       case Mode::STALE_REQUEST: ++result.policy.identity.request_id; break;
       case Mode::STALE_CONTEXT: ++result.policy.identity.context_id; break;
-      case Mode::BAD_DISPOSITIONS: result.policy.dispositions.clear(); break;
+      case Mode::BAD_DISPOSITIONS: result.policy.dispositions.push_back(pm::RouteZoneDisposition::HARD_AVOID); break;
       case Mode::BAD_RAW: result.policy.endpoint_exempt = {0, 0, 0}; break;
       case Mode::FAIL_SECOND: if (p.identity.leg == 1) result.status = pm::RouteSearchStatus::NO_ROUTE; break;
       case Mode::NONFINITE_SECOND: if (p.identity.leg == 1) result.points.back().z() = std::numeric_limits<double>::quiet_NaN(); break;
@@ -274,7 +275,6 @@ rclcpp::Node::SharedPtr nodeFor(const char *config, const std::string &name) {
   rclcpp::NodeOptions options;
   options.arguments({"--ros-args", "--params-file", config});
   options.parameter_overrides({rclcpp::Parameter("manager/front_end", std::string("fm2")),
-      rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
       rclcpp::Parameter("chain/enable", true), rclcpp::Parameter("chain/segments", 3),
       rclcpp::Parameter("chain/phase/enable", false), rclcpp::Parameter("chain/author_from_route", true),
       rclcpp::Parameter("chain/parallel", true), rclcpp::Parameter("optimization/risk_parallel_threads", 1)});
@@ -299,8 +299,7 @@ void routeIntegration(const char *config) {
     auto node = nodeFor(config, "route_backend_manager");
     pm::PathManager manager(node); manager.initOptimizer();
     manager.setTerrainData(flatTerrain());
-    check(manager.setRiskZonesRuntime({{Eigen::Vector3d(180, 40, 8), 4.0, 1.0}}),
-          "zone-bearing fixture installs a distant nonintersecting policy volume");
+    installEmptyRiskFixture(manager);
     const auto baseline = manager.planCommittedRoute(head(), waypoints());
     check(baseline.has_value(), "default backend plans the real two-leg fixture");
     if (!baseline) return;
@@ -324,7 +323,7 @@ void routeIntegration(const char *config) {
                 a.identity.search_serial == 1 && z.identity.search_serial == 2 &&
                 a.identity.leg == 0 && z.identity.leg == 1,
             "actual leg identities carry unique invocation, stable owner, current epoch and ordered serials");
-      check(a.has_distance_field && a.has_elevation && a.zone_count == 1 &&
+      check(a.has_distance_field && a.has_elevation && a.zone_count == 0 &&
                 a.model == manager.vehicleModel().get() && z.model == a.model &&
                 a.identity.environment_revision == manager.environmentRevision() &&
                 a.identity.zone_generation == manager.zonePolicyGeneration(),
@@ -332,13 +331,13 @@ void routeIntegration(const char *config) {
     }
     auto captures = manager.legPolicySnapshots();
     check(captures.size() == 2 && captures[0].policy.valid && captures[1].policy.valid &&
-              captures[0].policy.zones.size() == 1 && captures[1].policy.zones.size() == 1,
+              captures[0].policy.zones.empty() && captures[1].policy.zones.empty(),
           "measured replacement metadata becomes complete per-leg policy captures");
     retained_raw = reusable->last_result; raw_points = retained_raw.points;
     const std::vector<std::pair<RealWrapper::Mode, std::string>> unmeasured = {
         {RealWrapper::Mode::UNKNOWN_ALL, "unknown"}, {RealWrapper::Mode::UNKNOWN_FIRST, "first-leg unknown"},
         {RealWrapper::Mode::UNKNOWN_SECOND, "second-leg unknown"}, {RealWrapper::Mode::STALE_REQUEST, "stale invocation"},
-        {RealWrapper::Mode::STALE_CONTEXT, "wrong owner"}, {RealWrapper::Mode::BAD_DISPOSITIONS, "missing dispositions"},
+        {RealWrapper::Mode::STALE_CONTEXT, "wrong owner"}, {RealWrapper::Mode::BAD_DISPOSITIONS, "excess dispositions"},
         {RealWrapper::Mode::BAD_RAW, "malformed raw diagnostics"}};
     for (const auto &entry : unmeasured) {
       reusable->mode = entry.first;
@@ -373,7 +372,8 @@ void routeIntegration(const char *config) {
   {
     auto node = nodeFor(config, "route_backend_second_owner");
     pm::PathManager manager(node); manager.initOptimizer(); manager.setTerrainData(flatTerrain());
-    manager.setRiskZonesRuntime({}); manager.setRouteSearchBackend(reusable);
+    installEmptyRiskFixture(manager);
+    manager.setRouteSearchBackend(reusable);
     const auto calls = reusable->observations.size();
     const auto route = manager.planCommittedRoute(head(), waypoints());
     check(route.has_value() && reusable->observations.size() >= calls + 2,
@@ -394,7 +394,8 @@ void facadeIntegration(const char *config) {
   auto node = nodeFor(config, "route_backend_facade");
   auto backend = pm::makeRosPlanningBackend(node); auto *ros = backend.get();
   pm::MissionPlanner planner({}, {}, std::move(backend));
-  ros->setTerrainData(flatTerrain()); planner.setRiskZones({});
+  ros->setTerrainData(flatTerrain());
+  installEmptyRiskFixture(*ros->executionManager());
   pm::MissionPlanRequest request; request.head = head();
   request.waypoints = {Eigen::Vector3d(330, 150, 4)};
   request.tail = ego_planner::TailBoundary::pinned(request.head.vel_u, Eigen::Vector3d::Zero());

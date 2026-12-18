@@ -1,6 +1,7 @@
 // Exercise the real optimizer boundary: independent input/output ownership,
 // failure classification and compatibility with existing callers. Algorithm
 // preservation is also checked by the existing chain/RViz regression runs.
+#include "empty_risk_fixture.hpp"
 #include "path_manager/path_manager.h"
 #include "path_manager/route_slice_solver.h"
 
@@ -84,12 +85,12 @@ int main(int argc, char **argv)
     options.arguments({"--ros-args", "--params-file", argv[1]});
     // The test owns concurrency so runs on different machines agree.
     options.parameter_overrides({
-        rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
         rclcpp::Parameter("optimization/risk_parallel_threads", 1)});
     auto node = rclcpp::Node::make_shared("route_slice_solver_test", options);
     node->declare_parameter("drone_id", 0);
     node->declare_parameter("enable_debug_logs", true);
     path_manager::PathManager manager(node);
+    installEmptyRiskFixture(manager);
     auto optimizer = manager.makeConfiguredOptimizer();
     const auto config = manager.sliceSolveConfig();
 

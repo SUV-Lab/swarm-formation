@@ -33,6 +33,8 @@ void RosPlanningBackend::initialize(PlanSettings settings, PlanningEnvironment e
     throw std::invalid_argument(
         "bound-node RosPlanningBackend uses live node parameters; "
         "PlanSettings.parameters must be empty");
+  if (environment.risk_zones)
+    throw std::invalid_argument("PlanningEnvironment.risk_zones is no longer supported. Supply a risk environment through the ROS adapter.");
   if (settings.vehicle_model && !settings.vehicle_model->valid())
     throw std::invalid_argument("initial VehicleModel is invalid");
   grid_map_msgs::msg::GridMap::SharedPtr initial_terrain;
@@ -112,8 +114,6 @@ void RosPlanningBackend::initialize(PlanSettings settings, PlanningEnvironment e
   // Missing fields perform zero clears, retaining the existing YAML state.
   if (initial_terrain && !manager_->setTerrainData(initial_terrain).accepted())
     throw std::invalid_argument("initial terrain was rejected during ingestion");
-  if (environment.risk_zones && !manager_->setRiskZonesRuntime(*environment.risk_zones))
-    throw std::invalid_argument("initial risk-zone set was rejected");
   if (environment.dynamic_obstacles) {
     manager_->clearDynamicObstacles();
     for (const auto &obstacle : *environment.dynamic_obstacles) {

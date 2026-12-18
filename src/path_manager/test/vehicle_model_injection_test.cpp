@@ -1,4 +1,5 @@
 // External installed-target consumer: no source include paths/private hooks.
+#include "empty_risk_fixture.hpp"
 #include <path_manager/mission_planner.h>
 #include "path_manager/ros_planning_backend.h"
 #include <path_manager/path_manager.h>
@@ -125,7 +126,6 @@ rclcpp::Node::SharedPtr makeNode(const char *config, const std::string &name) {
   rclcpp::NodeOptions options;
   options.arguments({"--ros-args", "--params-file", config});
   options.parameter_overrides({rclcpp::Parameter("chain/enable", true),
-      rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
       rclcpp::Parameter("chain/segments", 3),
       rclcpp::Parameter("chain/phase/enable", false),
       rclcpp::Parameter("chain/author_from_route", true),
@@ -235,7 +235,8 @@ void exercise(const char *config) {
     check(manager->vehicleModel().get() == identity_a, "manager refusal preserves the prior identity");
     manager->initOptimizer(true);
     check(manager->vehicleModel().get() == identity_a, "forced optimizer setup preserves the injected model identity");
-    ros->setTerrainData(terrain()); planner.setRiskZones({});
+    ros->setTerrainData(terrain());
+    installEmptyRiskFixture(*manager);
 
     auto request = mission();
     auto absolute_head = request.head; absolute_head.pos_u.z() += 2.0;

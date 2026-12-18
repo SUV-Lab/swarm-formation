@@ -8,7 +8,6 @@
 #include "path_manager/builtin_route_search.h"
 #include "path_manager/ros_route_search.h"
 #include "path_manager/probability_heatmap.h"
-#include "path_planner/risk_shape.h"
 
 #include <stdexcept>
 
@@ -33,7 +32,11 @@ namespace path_manager
             node_->get_name(), "./logs/runtime", swarm_formation::LogManager::INFO);
         
         PlanningEnvironmentOptions environment_options{};
-        std::vector<RiskZone> initial_risk_zones;
+        const auto &overrides = node_->get_node_parameters_interface()->get_parameter_overrides();
+        if (node_->has_parameter("manager/risk_model_mode") || overrides.count("manager/risk_model_mode"))
+            throw std::invalid_argument("Remove the obsolete manager/risk_model_mode parameter.");
+        if (node_->has_parameter("risk_zones") || overrides.count("risk_zones"))
+            throw std::invalid_argument("The risk_zones parameter is no longer supported. Supply risk_models.");
         enable_debug_logs_ = false;
         if (node_->has_parameter("enable_debug_logs")) {
             node_->get_parameter("enable_debug_logs", enable_debug_logs_);
@@ -315,65 +318,6 @@ namespace path_manager
         log_manager_->infof("world='%s' (no ESDF disk cache; boxes-only SDF builds on demand)",
                             world_name.c_str());
 
-        // Parse risk zones: [cx, cy, cz, sensing_range, max_risk_level, ...]
-        node_->declare_parameter("risk_zones", std::vector<double>{});
-        std::vector<double> tz_params;
-        node_->get_parameter("risk_zones", tz_params);
-        log_manager_->infof("Risk zone params size: %zu", tz_params.size());
-        if (tz_params.size() >= 5 && tz_params.size() % 5 == 0) {
-            // [PA-7] Validate BEFORE adopting anything. Both RiskZone's own
-            // declaration and risk_zones.yaml state peak MUST be in (0, 1];
-            // this loader used to assign it raw, so 0, a negative, >1, NaN and
-            // Inf all became live field parameters.
-            //
-            // ATOMIC REJECTION: the whole set is refused rather than the
-            // offending zone. Dropping one zone silently REMOVES a hazard from
-            // the field and the planner then routes straight through it.
-            //
-            // This does NOT make startup fail-closed at system level: a
-            // rejected config leaves zero zones and planning continues. Whether
-            // it should is an open policy question (ledger PA-7).
-            std::vector<RiskZone> parsed;
-            size_t bad = 0;
-            for (size_t ti = 0; ti < tz_params.size(); ti += 5) {
-                RiskZone tz;
-                tz.center = Eigen::Vector3d(tz_params[ti], tz_params[ti+1], tz_params[ti+2]);
-                tz.reach = tz_params[ti+3];
-                tz.peak = tz_params[ti+4];
-                const bool geom_ok = std::isfinite(tz.center.x()) &&
-                                     std::isfinite(tz.center.y()) &&
-                                     std::isfinite(tz.center.z()) &&
-                                     std::isfinite(tz.reach) && tz.reach > 0.0;
-                if (!geom_ok || !mmp::risk::isValidPeak(tz.peak)) {
-                    ++bad;
-                    log_manager_->errorf(
-                        "  RiskZone #%zu REJECTED: center=(%.3f,%.3f,%.3f) "
-                        "range=%.3f peak=%.3f — peak must be finite and in "
-                        "(0, 1], range must be finite and > 0",
-                        ti / 5, tz.center.x(), tz.center.y(), tz.center.z(),
-                        tz.reach, tz.peak);
-                    continue;
-                }
-                parsed.push_back(tz);
-                log_manager_->infof("  RiskZone #%zu: center=(%.1f,%.1f,%.1f) range=%.1f risk=%.1f",
-                    parsed.size()-1, tz.center.x(), tz.center.y(), tz.center.z(),
-                    tz.reach, tz.peak);
-            }
-            if (bad > 0) {
-                log_manager_->errorf(
-                    "risk_zones REJECTED: %zu of %zu zones invalid — loading "
-                    "NONE. A partially loaded set would hide %zu hazard(s).",
-                    bad, tz_params.size() / 5, bad);
-            } else {
-                initial_risk_zones = std::move(parsed);
-                log_manager_->infof("Loaded %zu risk zones (risk_weight=%.1f)", initial_risk_zones.size(), risk_weight_);
-            }
-        } else if (tz_params.empty()) {
-            log_manager_->infof("No risk zones configured");
-        } else {
-            log_manager_->warnf("Invalid risk_zones param size: %zu (must be multiple of 5)", tz_params.size());
-        }
-
         // Read legacy parameters even when the optional ROS connection is off.
         node_->declare_parameter("path_scale", 1.5);
         node_->get_parameter("path_scale", path_scale_);
@@ -387,7 +331,7 @@ namespace path_manager
         // ideal circular fallback; setTerrainData() replaces it with the DEM-
         // masked field as soon as the heightmap is ready.
         environment_ = std::make_unique<PlanningEnvironmentStore>(
-            environment_options, log_manager_, std::move(initial_risk_zones));
+            environment_options, log_manager_);
         initRiskProbabilityBridge();
         publishEffectiveRiskField();
     }
@@ -884,7 +828,7 @@ std::string PathManager::stateEnvelopeProblem(
         last_clean_path_.clear();
         last_cap_ref_.clear();
         if (!probabilityRiskReady()) {
-            log_manager_->errorf("[RISK] default mode requires a valid resolved risk environment");
+            log_manager_->errorf("[RISK] Planning requires a valid resolved risk environment");
             return std::nullopt;
         }
         if (head.src == StartStateSource::UNSPECIFIED) {
@@ -1341,7 +1285,7 @@ bool PathManager::configureFrontEnd(RouteSearchProblem &problem, const DirectSol
 }
 
 void PathManager::publishFrontEndRoute(
-    const std::vector<Eigen::Vector3d> &route, double search_ms, double clearance)
+    const std::vector<Eigen::Vector3d> &route, double search_ms)
 {
     if (!visualization_) return;
     log_manager_->infof("A* route: %zu waypoints (%.1f ms)",
@@ -1350,7 +1294,6 @@ void PathManager::publishFrontEndRoute(
     // This diagnostic uses the canonical position-only query, explicitly
     // without endpoint taper, policy barrier, or objective weights. The
     // actual FM cost may include those planning adjustments separately.
-    const char* mode = probabilityRiskMode() ? "reference/planning" : "legacy";
     const size_t kRiskDumpMax = 200;
     double risk_max = 0.0, risk_sum = 0.0;
     for (size_t ri = 0; ri < route.size(); ++ri) {
@@ -1358,7 +1301,7 @@ void PathManager::publishFrontEndRoute(
         long double log_survival = 0;
         bool certain = false;
         for (size_t zi = 0; zi < environment_->riskZones().size(); ++zi) {
-            const double risk = riskZoneValue(zi, p, clearance);
+            const double risk = riskZoneValue(zi, p);
             if (!std::isfinite(risk) || risk < 0 || risk > 1)
                 throw std::domain_error("invalid front-end diagnostic risk");
             if (risk == 1) certain = true;
@@ -1368,12 +1311,12 @@ void PathManager::publishFrontEndRoute(
         risk_max = std::max(risk_max, risk);
         risk_sum += risk;
         if (route.size() <= kRiskDumpMax)
-            log_manager_->infof("  FE[%zu]: (%.2f, %.2f, %.2f) risk=%.6f mode=%s untapered",
-                               ri, p.x(), p.y(), p.z(), risk, mode);
+            log_manager_->infof("  FE[%zu]: (%.2f, %.2f, %.2f) risk=%.6f mode=reference/planning untapered",
+                               ri, p.x(), p.y(), p.z(), risk);
     }
     log_manager_->infof(
-        "  FE route risk: %zu wp, max=%.6f mean=%.6f mode=%s untapered; excludes barrier/weights",
-        route.size(), risk_max, risk_sum / std::max<size_t>(1, route.size()), mode);
+        "  FE route risk: %zu wp, max=%.6f mean=%.6f mode=reference/planning untapered; excludes barrier/weights",
+        route.size(), risk_max, risk_sum / std::max<size_t>(1, route.size()));
 
     visualization_->frontEndPath(visualization::makeFrontEndPath(
         route, rclcpp::Clock(RCL_ROS_TIME).now()));
@@ -1545,8 +1488,7 @@ std::optional<RouteProfileResult> PathManager::planFrontEnd(
 
     auto t_rrt_end = std::chrono::steady_clock::now();
     publishFrontEndRoute(full_route,
-        std::chrono::duration<double, std::milli>(t_rrt_end - t_astar_start).count(),
-        context.config.obstacle_clearance);
+        std::chrono::duration<double, std::milli>(t_rrt_end - t_astar_start).count());
 
     // Publish the filleted front-end route above before denoising its
     // optimization pins. The value result preserves the pre-filter cap
@@ -1805,17 +1747,7 @@ double PathManager::riskEllipsoidRadius(const RiskZone &zone, const Eigen::Vecto
 
 double PathManager::riskZoneValue(size_t zone_index, const Eigen::Vector3d &pos) const
 {
-    return riskZoneValue(zone_index, pos, opt_obstacle_clearance_);
-}
-
-double PathManager::riskZoneValue(size_t zone_index, const Eigen::Vector3d &pos,
-                                  double clearance) const
-{
-    if (probabilityRiskMode()) {
-        const auto callback = probabilityReferenceCallback();
-        return callback(zone_index, pos);
-    }
-    return environment_->riskValue(zone_index, pos, clearance);
+    return probabilityReferenceCallback()(zone_index, pos);
 }
 
 double PathManager::riskShadowCeiling(size_t zone_index, const Eigen::Vector3d &pos) const
@@ -1896,7 +1828,7 @@ visualization::RiskView PathManager::riskVisualizationView(double clearance) con
          [this](double x, double y, float *h, float *dx, float *dy) {
              return environment_->terrain().getElevationAndGrad(x, y, h, dx, dy);
          }},
-        [this, clearance](size_t i, const Eigen::Vector3d &p) { return riskZoneValue(i, p, clearance); },
+        [this](size_t i, const Eigen::Vector3d &p) { return riskZoneValue(i, p); },
         [this, clearance](size_t i, const Eigen::Vector3d &p) { return riskVisibilityValue(i, p, clearance); },
         [this](size_t i, const Eigen::Vector3d &p) { return riskShadowCeiling(i, p); }};
     if (const auto snapshot = riskProbabilitySnapshot()) {
@@ -2030,7 +1962,7 @@ void PathManager::publishRiskHeatmap()
 {
     if (!visualization_) return;
     const bool show_probability = probability_heatmap_content_ == "probability" ||
-        (probability_heatmap_content_ == "auto" && probabilityRiskMode() &&
+        (probability_heatmap_content_ == "auto" &&
          risk_mask_viz_mode_ == "heatmap");
     auto settings = riskVisualizationSettings();
     if (show_probability || !probabilityRiskReady()) settings.mode = "disabled";
@@ -2052,9 +1984,7 @@ void PathManager::publishRiskHeatmap()
         auto map = visualization::makeProbabilityHeatmap(snapshot.get(), slice, node_->now());
         if (!show_probability)
             map.description = "N/A: probability heatmap inactive. Select manager/risk_heatmap_content=probability "
-                              "or auto with default mode and heatmap. Visibility uses a separate layer.";
-        else if (!probabilityRiskMode())
-            map.description = "N/A: probability heatmap requires default mode; legacy values are not probabilities.";
+                              "or auto with heatmap. Visibility uses a separate layer.";
         map.description += "\nPlanner session: " + riskSessionId();
         visualization_->probabilityHeatmap(map.grid, map.description);
     } catch (const std::exception &error) {
@@ -2446,23 +2376,9 @@ void PathManager::bindRiskZonesToSearcher()
         });
 }
 
-bool PathManager::setRiskZonesRuntime(const std::vector<RiskZone> &zones)
+bool PathManager::setRiskZonesRuntime(const std::vector<RiskZone> &)
 {
-    if (probabilityRiskMode()) return false;
-    if (!environment_->setRiskZones(zones)) return false;
-    publishEffectiveRiskField();
-    bindRiskZonesToSearcher();
-    bindRiskZonesToOptimizer();
-    // Avoid leaving the altitude panel and colored trajectory latched to the
-    // previous zone set while waiting for another plan request. Empty zones
-    // intentionally flow through these publishers as clear/delete messages.
-    if (execution_->current().traj_id > 0 &&
-        execution_->current().duration > 0.0 &&
-        std::isfinite(execution_->current().duration)) {
-        publishTrajRisk(execution_->current().traj);
-        publishRiskProfile(execution_->current().traj);
-    }
-    return true;
+    return false;
 }
 
 void PathManager::publishDynamicObstacles()

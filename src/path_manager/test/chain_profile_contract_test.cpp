@@ -1,5 +1,6 @@
 // Profile semantics must be identical before worker creation, in real workers
 // and after a refused request. Drive the installed public mission boundary.
+#include "empty_risk_fixture.hpp"
 #include "path_manager/mission_planner.h"
 #include "path_manager/ros_planning_backend.h"
 #include "path_manager/path_manager.h"
@@ -33,7 +34,6 @@ void exercise(const char *config)
   options.node_options.arguments({"--ros-args", "--params-file", config});
   pm::PlanSettings settings;
   settings.attach_visualization = false;
-  settings.parameters["manager/risk_model_mode"] = std::string("legacy");
   settings.parameters["chain/enable"] = true;
   settings.parameters["chain/segments"] = int64_t(0);
   settings.parameters["chain/auto_pieces_per_segment"] = int64_t(35);
@@ -49,13 +49,13 @@ void exercise(const char *config)
   terrain.elevation.assign(180 * 150, 2.0f);
   pm::PlanningEnvironment environment;
   environment.terrain = std::move(terrain);
-  environment.risk_zones = std::vector<pm::RiskZone>{};
   auto backend = pm::makeRosPlanningBackend(std::move(options));
   auto *adapter = backend.get();
   pm::MissionPlanner planner(std::move(settings), std::move(environment),
                              std::move(backend));
   const auto node = adapter->node();
   const auto manager = adapter->executionManager();
+  installEmptyRiskFixture(*manager);
   const auto set = [&](const std::string &name, auto value) {
     if (!node->has_parameter(name)) node->declare_parameter(name, value);
     const auto result = node->set_parameter(rclcpp::Parameter(name, value));

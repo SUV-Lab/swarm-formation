@@ -12,6 +12,7 @@
 // 관측 방법: stderr 를 파일로 돌려 rclcpp 가 실제로 콘솔에 쓴 것을 읽는다.
 // 로그 문자열을 소스에서 grep 하는 것으로는 XOR 이 살아 있어도 통과한다.
 
+#include "../examples/empty_risk_environment.hpp"
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -72,6 +73,11 @@ grid_map_msgs::msg::GridMap::SharedPtr makeFlatMap() {
 mmp_mission_msgs::msg::TrajectoryCommand::SharedPtr makeCmd(
     int seq, const std::string &mission_id, double speed_mps) {
   auto m = std::make_shared<mmp_mission_msgs::msg::TrajectoryCommand>();
+  if (seq == 2) {
+    m->has_scenario_environment = true;
+    m->scenario_environment.risk_models = emptyExampleRiskEnvironment();
+    m->scenario_environment.obstacles.replace = true;
+  }
   m->drone_id = 0;
   m->sequence = seq;
   m->mission_id = mission_id;
@@ -188,7 +194,6 @@ int main(int argc, char **argv) {
       rclcpp::NodeOptions opt;
       opt.arguments({"--ros-args", "--params-file", argv[1]});
       opt.parameter_overrides({
-          rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
           rclcpp::Parameter("drone_id", 0),
           rclcpp::Parameter("chain/enable", false),
           rclcpp::Parameter("enable_debug_logs", c.debug_logs),

@@ -1,4 +1,6 @@
-// Legacy planning API example with an in-memory terrain.
+// Planning API example with in-memory terrain and an explicitly empty risk environment.
+#include "empty_risk_environment.hpp"
+#include "path_manager/path_manager.h"
 #include "path_manager/mission_planner.h"
 #include "path_manager/ros_planning_backend.h"
 
@@ -6,6 +8,7 @@
 
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -23,7 +26,6 @@ int main(int argc, char **argv)
     path_manager::RosPlanningOptions runtime;
     runtime.node_name = "mission_planner_example";
     runtime.node_options.arguments({"--ros-args", "--params-file", argv[1]});
-    runtime.node_options.append_parameter_override("manager/risk_model_mode", std::string("legacy"));
     path_manager::PlanSettings settings;  // sparse typed overrides, if needed
 
     // A 36 km x 30 km flat terrain at 200 m ASL. Existing frame units are
@@ -39,10 +41,13 @@ int main(int argc, char **argv)
     terrain.elevation.assign(150 * 180, 2.0f);
     path_manager::PlanningEnvironment environment;
     environment.terrain = std::move(terrain);
-    // Missing risk_zones/dynamic_obstacles fields preserve configured state.
+    auto backend = path_manager::makeRosPlanningBackend(std::move(runtime));
+    auto *adapter = backend.get();
     path_manager::MissionPlanner planner(
-        std::move(settings), std::move(environment),
-        path_manager::makeRosPlanningBackend(std::move(runtime)));
+        std::move(settings), std::move(environment), std::move(backend));
+    std::string reason;
+    if (!adapter->executionManager()->setRiskModelsRuntime(emptyExampleRiskEnvironment(), &reason))
+      throw std::runtime_error("Invalid example risk environment: " + reason);
 
     path_manager::MissionPlanRequest mission;
     mission.head.src = path_manager::StartStateSource::STATED_VECTOR;

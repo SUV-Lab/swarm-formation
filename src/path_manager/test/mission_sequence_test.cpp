@@ -36,6 +36,7 @@
 //
 // 실제 솔브를 돌리므로 chain_experiment_test 와 같은 부류다.
 
+#include "../examples/empty_risk_environment.hpp"
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -95,6 +96,11 @@ mmp_mission_msgs::msg::TrajectoryCommand::SharedPtr makeMission(
     const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
     double speed_mps = 150.0) {
   auto m = std::make_shared<mmp_mission_msgs::msg::TrajectoryCommand>();
+  if (seq == 1) {
+    m->has_scenario_environment = true;
+    m->scenario_environment.risk_models = emptyExampleRiskEnvironment();
+    m->scenario_environment.obstacles.replace = true;
+  }
   m->drone_id = 0;              // SEQUENTIAL_START 가 drone_id_ <= 0 에 걸림
   m->sequence = seq;
   m->mission_id = mission_id;
@@ -154,7 +160,6 @@ int main(int argc, char **argv) {
   rclcpp::NodeOptions options;
   options.arguments({"--ros-args", "--params-file", argv[1]});
   options.parameter_overrides({
-      rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
       rclcpp::Parameter("drone_id", 0),
       rclcpp::Parameter("chain/enable", false),
   });

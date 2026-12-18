@@ -229,11 +229,6 @@ target_link_libraries(terrain_pitch_test ${PROJECT_NAME}_lib)
 ament_target_dependencies(terrain_pitch_test
   ${PATH_MANAGER_DEPENDENCIES})
 
-add_executable(terrain_risk_mask_test test/terrain_risk_mask_test.cpp)
-target_link_libraries(terrain_risk_mask_test ${PROJECT_NAME}_lib)
-ament_target_dependencies(terrain_risk_mask_test
-  ${PATH_MANAGER_DEPENDENCIES})
-
 # [CHAIN] Stage-1 experiment: baseline vs chained plan on a synthetic DEM,
 # auditing every junction of the stitched trajectory for P/V/A continuity.
 # Manual harness (like risk_scenarios_test), NOT registered with ctest: it
@@ -449,13 +444,9 @@ if(BUILD_TESTING)
     COMMAND $<TARGET_FILE:start_claim_test>
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 60)
-  # Spins its own node + intra-process pubs; needs a working RMW but no
-  # external nodes.
-  # [PA-1/PA-7] The risk CONTRACT — properties, cross-layer identity, and peak
-  # admissibility. Deliberately does not pin the exponent; see the file header.
+  # Pure risk shape, derivative and peak admissibility contracts.
   ament_add_test(risk_contract_test
     COMMAND $<TARGET_FILE:risk_contract_test>
-      ${CMAKE_CURRENT_SOURCE_DIR}/config/optimizer_params.yaml
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 300)
   ament_add_test(probability_optimizer_test
@@ -480,10 +471,6 @@ if(BUILD_TESTING)
     COMMAND $<TARGET_FILE:terrain_pitch_test>
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 120)
-  ament_add_test(terrain_risk_mask_test
-    COMMAND $<TARGET_FILE:terrain_risk_mask_test>
-    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
-    TIMEOUT 300)
   # Pure math + synthetic-closure gates: fast and hermetic, so it IS
   # ctest-registered (unlike the solver-driving chain harness).
   ament_add_test(waypoint_experiment_test
@@ -662,9 +649,8 @@ if(BUILD_TESTING)
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 300)
 
-  # The 69-variant chain sweep. The binary takes ONE variant per invocation
-  # and has no "all" switch, so registering $<TARGET_FILE:chain_experiment_test>
-  # would silently run the baseline variant alone — 1 of 69, reported green.
+  # The binary takes one variant per invocation. A direct registration would
+  # only run the baseline, so the driver invokes each supported variant.
   # The script derives the variant list from the source, which is what keeps a
   # newly added variant from quietly stopping being run.
   #
@@ -780,10 +766,6 @@ install(TARGETS terrain_pitch_test
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(TARGETS terrain_risk_mask_test
-  DESTINATION lib/${PROJECT_NAME}
-)
-
 install(TARGETS chain_experiment_test
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -846,6 +828,7 @@ install(FILES
   examples/library_consumer/CMakeLists.txt
   examples/library_consumer/README.md
   examples/mission_planner_example.cpp
+  examples/empty_risk_environment.hpp
   examples/flight_evaluator_example.cpp
   DESTINATION share/${PROJECT_NAME}/examples/library_consumer
 )

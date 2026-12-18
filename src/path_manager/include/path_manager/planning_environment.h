@@ -47,8 +47,8 @@ struct BoxObstacle {
 using DynamicObstacle = std::variant<SphereObstacle, BoxObstacle>;
 
 // Initial environment patch. An absent field makes no setter call. Present
-// empty zones/obstacles deliberately clear using the existing API semantics.
-// Apply terrain, zones, then obstacle clear/add in vector order. Terrain removal
+// empty obstacles clear the current list. The ROS backend rejects the retired
+// risk_zones field. Apply terrain, then obstacle clear/add in vector order. Terrain removal
 // is explicit clearTerrain(). This is owned input, not a frozen live snapshot.
 struct PlanningEnvironment {
   std::optional<TerrainGrid> terrain;

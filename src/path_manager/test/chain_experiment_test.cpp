@@ -10,11 +10,8 @@
 //
 // Run inside the dev container from the workspace root:
 //   ./install/path_manager/lib/path_manager/chain_experiment_test \
-//       [optimizer_params.yaml] [segments] [zone] [segdiff]
+//       [optimizer_params.yaml] [segments] [segdiff]
 // Optional literals (any order after the first two args):
-//   zone     — plants one risk zone straddling the first junction's nominal
-//              position, exercising the moat+taper nudge: the junction must
-//              move off its equal-time station and seams stay exact.
 //   segdiff  — stage-2 per-segment requirement overrides: segment 1 prices
 //              time 4x (optimization/weight_time=1000), the last segment
 //              lowers its speed ceiling (optimization/max_vel=1.8). The
@@ -28,12 +25,12 @@
 //              the single-shot plan flies (both slots identical).
 // The [CHAIN]/[CHAIN-REPORT] narrative lands in ./logs/runtime/ (LogManager
 // is file-only); this binary prints the machine-checkable verdicts to stdout.
+#include "empty_risk_fixture.hpp"
 #include <algorithm>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sstream>
 #include <cmath>
-#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -47,7 +44,6 @@
 
 #include "path_manager/segment_chain_planner.h"
 #include "path_manager/transition_phase.h"
-#include "path_manager/waypoint_eval.h"
 
 namespace {
 
@@ -117,7 +113,6 @@ static void segvHandler(int sig)
   _exit(139);
 }
 
-
 // [HEAD-POLICY] plan() takes the head as one value now. These call sites
 // used to assemble three booleans by hand, which is exactly the assembly
 // that produced an illegal combination in production (a prescribed
@@ -148,139 +143,127 @@ int main(int argc, char **argv)
                  "optimizer_params.yaml";
   int segments = argc > 2 ? std::atoi(argv[2]) : 3;
 
-  bool with_zone = false, with_segdiff = false, with_twice = false,
-       with_failrestore = false, with_altcap = false, with_terminal = false,
-       with_profilebaseline = false, with_profilefallback = false,
-       with_tinyturn = false, with_route = false, with_par = false,
-       with_auto = false, with_autosmall = false, with_tailfix = false,
-       with_tailzero = false, with_tailacc = false, with_exclusive = false,
-       with_phase = false, with_phasefall = false, with_phase2 = false,
-       with_phaseweight = false, with_mergetail = false, with_failtail = false,
-       with_depedge = false, with_arredge = false, with_departop = false,
-       with_initfail = false, with_initok = false, with_synthclamp = false,
-       with_unsafedirect = false, with_initaccfail = false,
+  bool with_segdiff = false, with_twice = false, with_failrestore = false,
+       with_altcap = false, with_terminal = false, with_profilebaseline = false,
+       with_profilefallback = false, with_tinyturn = false, with_route = false,
+       with_par = false, with_auto = false, with_autosmall = false,
+       with_tailfix = false, with_tailzero = false, with_tailacc = false,
+       with_exclusive = false, with_phase = false, with_phasefall = false,
+       with_phase2 = false, with_phaseweight = false, with_mergetail = false,
+       with_failtail = false, with_depedge = false, with_arredge = false,
+       with_departop = false, with_initfail = false, with_initok = false,
+       with_synthclamp = false, with_unsafedirect = false, with_initaccfail = false,
        with_initnan = false, with_arredge2 = false, with_twophase = false,
-       with_pvaprobe = false, with_initceiling = false,
-       with_handoffcap = false, with_overroutebad = false,
-       with_transfallback = false, with_prefixfallback = false,
-       with_tailcap = false, with_overrouteretry = false,
-       with_badspans = false, with_zonesnapshot = false,
-       with_zonewall = false, with_zonepass0 = false, with_hardpen = false,
-       with_standoffpen = false, with_wpzone = false,
-       with_nophasedirect = false, with_baserefuse = false,
-       with_reststart = false, with_capstart = false,
-       with_headsrc = false, with_legpolicy = false, with_legtags = false,
-       with_legleadin = false, with_legchain = false, with_legaudit = false,
-       with_wpzonepass0 = false, with_legmid = false,
-       with_cutarc = false, with_transwp = false, with_legseam = false,
+       with_pvaprobe = false, with_initceiling = false, with_handoffcap = false,
+       with_overroutebad = false, with_transfallback = false, with_prefixfallback = false,
+       with_tailcap = false, with_overrouteretry = false, with_badspans = false,
+       with_nophasedirect = false, with_reststart = false, with_capstart = false,
+       with_headsrc = false, with_legtags = false, with_legleadin = false,
+       with_legmid = false, with_cutarc = false, with_transwp = false,
        with_dynprobe = false, with_fm2fail = false, with_envchange = false,
-       with_stageorder = false,
-       with_legfail = false, with_finalclear = false,
-       with_zonemultileg = false, with_transition = false,
-       with_transitionauto = false, with_s8bounds = false,
-       with_waypoints = false;
+       with_stageorder = false, with_finalclear = false, with_transition = false,
+       with_transitionauto = false, with_s8bounds = false;
   for (int a = 3; a < argc; ++a) {
     const std::string v(argv[a]);
-    if (v == "zone") with_zone = true;
     if (v == "segdiff") with_segdiff = true;
     // Full baseline profiles include manager-owned settings and thread
     // budgets, unlike the narrower route-worker profile. Re-search each
     // segment so its private front-end visibility provider is exercised.
-    if (v == "profilebaseline") {
+    else if (v == "profilebaseline") {
       with_profilebaseline = true; with_twice = true;
     }
     // Force a hard-limit fallback, then run a fresh unprofiled mission in
     // the same process to detect either transient writes or leaked caps.
-    if (v == "profilefallback") {
+    else if (v == "profilefallback") {
       with_profilefallback = true; with_route = true;
       with_tailfix = true; with_failtail = true;
     }
     // terminal: appends the stage-3 prescribed helix descent after the
     // chain. The whole-trajectory junction audit then covers its internal
     // Hermite joints AND the handoff seam under the same 1e-6 threshold.
-    if (v == "terminal") with_terminal = true;
+    else if (v == "terminal") with_terminal = true;
     // tinyturn: terminal with turns=0.05 — small enough that no curvature
     // hold fits and the TRIANGLE profile branch runs. The exit-heading
     // budget check below is what pins its turn arithmetic (a factor-of-2
     // error once delivered half the requested heading change, invisibly to
     // every continuity check).
-    if (v == "tinyturn") with_tinyturn = true;
+    else if (v == "tinyturn") with_tinyturn = true;
     // route / par: the baseline-free contract-authoring mode, sequential
     // and threaded — the audit found the headline feature had zero test
     // coverage. Assertions reuse the whole-trajectory junction sweep plus
     // route-specific storage semantics (both slots carry the chained
     // flight).
-    if (v == "route") with_route = true;
+    else if (v == "route") with_route = true;
     // [PHASE] junction-rule variants (route mode implied): phase = handoffs
     // pinned on the smooth fixture (SUCCESS, no degrade); phasefall =
     // impossible departure arc -> balanced junctions + DEGRADED(
     // PHASE_BOUNDARY_FALLBACK); phase2 = N=2 single shared handoff.
-    if (v == "phase") { with_route = true; with_phase = true; }
-    if (v == "phasefall") { with_route = true; with_phase = true; with_phasefall = true; }
-    if (v == "phase2") { with_route = true; with_phase = true; with_phase2 = true; }
+    else if (v == "phase") { with_route = true; with_phase = true; }
+    else if (v == "phasefall") { with_route = true; with_phase = true; with_phasefall = true; }
+    else if (v == "phase2") { with_route = true; with_phase = true; with_phase2 = true; }
     // phaseweight: arrival profile pins max_vel=1.8 (hard-max, whitelisted)
     // in ROUTE mode — the tail region must actually slow while the middle
     // cruises, proving per-worker configs reach the cost function.
-    if (v == "phaseweight") { with_route = true; with_phase = true; with_phaseweight = true; }
+    else if (v == "phaseweight") { with_route = true; with_phase = true; with_phaseweight = true; }
     // mergetail: last segment failure injected -> the MERGED span must
     // still deliver the mission's prescribed final state.
     // failtail: ALL workers fail (-1) -> the single-shot FALLBACK must
     // still deliver it (and degrade, not silently succeed).
-    if (v == "mergetail") { with_route = true; with_tailfix = true; with_mergetail = true; }
-    if (v == "failtail") { with_route = true; with_tailfix = true; with_failtail = true; }
+    else if (v == "mergetail") { with_route = true; with_tailfix = true; with_mergetail = true; }
+    else if (v == "failtail") { with_route = true; with_tailfix = true; with_failtail = true; }
     // [PHASE-DEP] edge-boundary rescues: depedge injects a departure solve
     // failure (one-shot) -> connector-seed retry at the SAME handoff must
     // rescue with phase semantics intact; arredge injects the arrival solve
     // failure -> the handoff moves EARLIER among screened candidates.
     // departop plans with an initial velocity OPPOSITE the route and shape-
     // checks the head region (no worm: bounded total turn, no self-cross).
-    if (v == "depedge") { with_route = true; with_phase = true; with_depedge = true; }
-    if (v == "arredge") { with_route = true; with_phase = true; with_arredge = true; }
+    else if (v == "depedge") { with_route = true; with_phase = true; with_depedge = true; }
+    else if (v == "arredge") { with_route = true; with_phase = true; with_arredge = true; }
     // [PHASE-N2] arredge2: the arrival segment fails at N=2, where ONE
     // junction serves both handoffs. Stated policy is "no arrival retry" —
     // the plan must go direct with that reason, never silently report a
     // screening failure and never mislabel a merged span.
-    if (v == "arredge2") {
+    else if (v == "arredge2") {
       with_route = true; with_phase = true; with_phase2 = true;
       with_arredge2 = true;
     }
     // twophase: two plans in ONE process with DIFFERENT segment counts, to
     // prove no per-plan state (segments_, screened candidates) survives into
     // the next mission — the merge ladder decrements segments_ in flight.
-    if (v == "twophase") { with_route = true; with_phase = true; with_twophase = true; }
-    if (v == "departop") { with_route = true; with_phase = true; with_departop = true; }
-    if (v == "par") { with_route = true; with_par = true; }
+    else if (v == "twophase") { with_route = true; with_phase = true; with_twophase = true; }
+    else if (v == "departop") { with_route = true; with_phase = true; with_departop = true; }
+    else if (v == "par") { with_route = true; with_par = true; }
     // twice: plan the SAME mission twice in one process. The second baseline
     // must still use mission-wide settings, with identical duration/pieces.
-    if (v == "twice") with_twice = true;
+    else if (v == "twice") with_twice = true;
     // failrestore: seg2 gets an unflyable ceiling (0.5 u/s = 50 m/s, far
     // below stall) so a segment run FAILS mid-chain with a private profile;
     // the chain must fall back to the baseline and the next plan must use
     // unchanged mission settings (verified by its baseline).
-    if (v == "failrestore") with_failrestore = true;
+    else if (v == "failrestore") with_failrestore = true;
     // altcap: overrides one of the four PathManager-consumed optimization/*
     // values (alt_cap_headroom) on seg2 — the [ALT] z-band log line for
     // that solve shifts by +0.8 u without changing shared parameters.
-    if (v == "altcap") with_altcap = true;
+    else if (v == "altcap") with_altcap = true;
     // auto / autosmall: [AUTO-N] mission-sized segment count — see the
     // usage block above for what each one pins.
-    if (v == "auto") with_auto = true;
-    if (v == "autosmall") with_autosmall = true;
+    else if (v == "auto") with_auto = true;
+    else if (v == "autosmall") with_autosmall = true;
     // [PHASE] tail-boundary variants: tailfix (prescribed final vel+acc,
     // 1e-8 arrival tolerance — observed 1e-13, the slack is test headroom),
     // tailzero (sub-stall final speed: FAILED by default, DEGRADED with the
     // relaxation opt-in), tailacc (acceleration-only prescription rides the
     // level entry).
-    if (v == "tailfix") with_tailfix = true;
+    else if (v == "tailfix") with_tailfix = true;
     // A prescribed velocity above the segment ceiling must remain prescribed.
-    if (v == "tailcap") { with_tailfix = true; with_segdiff = true; with_tailcap = true; }
-    if (v == "prefixfallback") { with_route = true; with_prefixfallback = true; }
+    else if (v == "tailcap") { with_tailfix = true; with_segdiff = true; with_tailcap = true; }
+    else if (v == "prefixfallback") { with_route = true; with_prefixfallback = true; }
     // exclusive: terminal geometry toggled ON while the mission prescribes
     // the final state — the guard must skip the helix, so the prescribed
     // tail (tailfix checks) is still the trajectory's true end.
-    if (v == "exclusive") { with_tailfix = true; with_exclusive = true; }
-    if (v == "tailzero") with_tailzero = true;
-    if (v == "tailacc") with_tailacc = true;
+    else if (v == "exclusive") { with_tailfix = true; with_exclusive = true; }
+    else if (v == "tailzero") with_tailzero = true;
+    else if (v == "tailacc") with_tailacc = true;
     // [ENVELOPE] contract-1 entry-validation variants. initfail: commanded
     // initial velocity OUTSIDE the validity cone (γ = 32° > 30°) — must
     // FAIL(INITIAL_MODE_UNSUPPORTED) at plan entry with NO front-end or
@@ -294,93 +277,65 @@ int main(int argc, char **argv)
     // unsafedirect: the phase-mode direct
     // fallback vs the flight fitness gate — passes under the default budget
     // (DEGRADED), FAILS(DIRECT_FALLBACK_UNSAFE) under an impossible one.
-    if (v == "initfail") { with_route = true; with_phase = true; with_initfail = true; }
+    else if (v == "initfail") { with_route = true; with_phase = true; with_initfail = true; }
     // initaccfail: lawful velocity (180 m/s level) but a commanded
     // acceleration only ~51 g of lateral load could deliver — the full-PVA
     // judgment (inverse dynamics) must reject what the velocity screen
     // alone would certify.
-    if (v == "initaccfail") { with_route = true; with_phase = true; with_initaccfail = true; }
+    else if (v == "initaccfail") { with_route = true; with_phase = true; with_initaccfail = true; }
     // initnan: NaN in the commanded acceleration. Finiteness is judged
     // BEFORE the dynamics-model-off early return, so a NaN state is
     // rejected whether or not the model is loaded (fail-closed ordering).
-    if (v == "initnan") { with_route = true; with_phase = true; with_initnan = true; }
+    else if (v == "initnan") { with_route = true; with_phase = true; with_initnan = true; }
     // initceiling: 210 m/s level — INSIDE the dynamics model's speed range
     // (max 230) but ABOVE the frame cap (max_vel 2.0 u/s = 200 m/s). The
     // validator must reject on the EFFECTIVE ceiling, or the state passes
     // the entrance and fails in the solve.
-    if (v == "initceiling") { with_route = true; with_phase = true; with_initceiling = true; }
+    else if (v == "initceiling") { with_route = true; with_phase = true; with_initceiling = true; }
     // handoffcap: the EXPLICIT handoff ceiling decouples the entry contract
     // from the planning cap — 220 admits 210 m/s (which the default cap
     // refuses), 190 refuses 195 m/s, and the reason names the explicit cap.
-    if (v == "handoffcap") { with_route = true; with_handoffcap = true; }
+    else if (v == "handoffcap") { with_route = true; with_handoffcap = true; }
     // [S13] overroutebad: planOverRoute's fail-closed input contract — a
     // truncated cap, a displaced head, and a NaN vertex must each FAIL,
     // never silently degrade (sliceCommittedRoute would drop the cap).
-    if (v == "overroutebad") { with_route = true; with_overroutebad = true; }
+    else if (v == "overroutebad") { with_route = true; with_overroutebad = true; }
     // [S13] overrouteretry: the coordinator's retry pattern — planOverRoute
     // twice on the SAME committed route. The second call must see clean
     // plan-scoped state (phase blackboard reset, segments_ restored after
     // the first call's possible merge), so both produce the same chain.
-    if (v == "overrouteretry") { with_route = true; with_phase = true; with_overrouteretry = true; }
+    else if (v == "overrouteretry") { with_route = true; with_phase = true; with_overrouteretry = true; }
     // [S13] badspans: the evaluator's span input contract and the
     // stitched-verdict fail-closed path — malformed spans must yield
     // UNEVALUATED, and stitchedVerdictResult must turn UNEVALUATED into
     // FAILED with the stored trajectory invalidated.
-    if (v == "badspans") { with_route = true; with_badspans = true; }
-    // [S13] zonesnapshot: the per-zone policy snapshot the transition
-    // generator consumes — dispositions from the searcher's real state,
-    // the shared contact predicate, and generation-staleness on a zone
-    // list change.
-    if (v == "zonesnapshot") { with_route = true; with_zonesnapshot = true; }
-    // zonewall: pass-2/3 dispositions on an unavoidable full-corridor wall.
-    if (v == "zonewall") { with_route = true; with_zonewall = true; }
-    // zonepass0: zones + 3-pass policy OFF -> INVALID snapshot fail-closed.
-    if (v == "zonepass0") { with_route = true; with_zonepass0 = true; }
-    // hardpen: a flight is judged against a zone the policy marked
-    // HARD_AVOID and that the trajectory demonstrably passes through. No
-    // planner run can produce this — the 3-pass exists to avoid it — so the
-    // flight is SYNTHESISED and handed to the evaluator directly. Without
-    // it, "a hard contact refuses the flight" is a branch nothing executes.
-    if (v == "hardpen") { with_route = true; with_hardpen = true; }
-    if (v == "standoffpen") { with_route = true; with_standoffpen = true; }
-    if (v == "wpzone") { with_route = true; with_wpzone = true; }
-    if (v == "nophasedirect") { with_route = true; with_autosmall = true; with_nophasedirect = true; }
-    if (v == "baserefuse") { with_autosmall = true; with_baserefuse = true; }
-    if (v == "reststart") { with_route = true; with_reststart = true; }
-    if (v == "capstart") { with_route = true; with_capstart = true; }
-    if (v == "headsrc") { with_route = true; with_headsrc = true; }
-    if (v == "legpolicy") { with_route = true; with_legpolicy = true; }
-    if (v == "legtags") { with_route = true; with_legtags = true; }
-    if (v == "legleadin") { with_route = true; with_legleadin = true; }
-    if (v == "legchain") { with_legchain = true; }
-    if (v == "legaudit") { with_legaudit = true; }
-    if (v == "legmid") { with_legmid = true; }
-    if (v == "cutarc") { with_cutarc = true; }
-    if (v == "finalclear") { with_finalclear = true; }
-    if (v == "stageorder") { with_stageorder = true; }
-    if (v == "legseam") { with_legseam = true; }
-    if (v == "legfail") { with_legfail = true; }
-    if (v == "dynprobe") { with_dynprobe = true; }
-    if (v == "fm2fail") { with_fm2fail = true; }
-    if (v == "envchange") { with_envchange = true; }
-    if (v == "transwp") { with_transwp = true; with_route = true; }
-    if (v == "wpzonepass0") { with_wpzonepass0 = true; }
-    if (v == "zonemultileg") { with_route = true; with_zonemultileg = true; }
-    if (v == "transition") {
+    else if (v == "badspans") { with_route = true; with_badspans = true; }
+    else if (v == "nophasedirect") { with_route = true; with_autosmall = true; with_nophasedirect = true; }
+    else if (v == "reststart") { with_route = true; with_reststart = true; }
+    else if (v == "capstart") { with_route = true; with_capstart = true; }
+    else if (v == "headsrc") { with_route = true; with_headsrc = true; }
+    else if (v == "legtags") { with_route = true; with_legtags = true; }
+    else if (v == "legleadin") { with_route = true; with_legleadin = true; }
+    else if (v == "legmid") { with_legmid = true; }
+    else if (v == "cutarc") { with_cutarc = true; }
+    else if (v == "finalclear") { with_finalclear = true; }
+    else if (v == "stageorder") { with_stageorder = true; }
+    else if (v == "dynprobe") { with_dynprobe = true; }
+    else if (v == "fm2fail") { with_fm2fail = true; }
+    else if (v == "envchange") { with_envchange = true; }
+    else if (v == "transwp") { with_transwp = true; with_route = true; }
+    else if (v == "transition") {
       with_route = true; with_phase = true; with_transition = true;
     }
-    if (v == "s8bounds") { with_route = true; with_s8bounds = true; }
-    if (v == "waypoints") {
-      with_route = true; with_phase = true; with_waypoints = true;
-    }
-    if (v == "transitionauto") {
+    else if (v == "s8bounds") { with_route = true; with_s8bounds = true; }
+    else if (v == "transitionauto") {
       with_route = true; with_phase = true; with_transition = true;
       with_transitionauto = true;
     }
     // [S13] transfallback: with a transition active, the single-shot
     // fallback is forbidden — the below-threshold mission that normally
     // degrades to a direct plan must FAIL instead.
-    if (v == "transfallback") { with_route = true; with_phase = true; with_transfallback = true; }
+    else if (v == "transfallback") { with_route = true; with_phase = true; with_transfallback = true; }
     // [CONTRACT-2 EVAL] pvaprobe: INTERFACE-ONLY check that a
     // transition-generator handoff state (the JSBSim experiment's
     // dwell-complete PVA) can cross the boundary into the planner: fixed
@@ -390,10 +345,15 @@ int main(int argc, char **argv)
     // verdict: the example aircraft and the cruise model are different
     // vehicles, so pass or reject are both acceptable outcomes here —
     // the assertions only pin that plan() agrees with the validator.
-    if (v == "pvaprobe") { with_route = true; with_phase = true; with_pvaprobe = true; }
-    if (v == "initok") { with_route = true; with_phase = true; with_initok = true; }
-    if (v == "synthclamp") { with_route = true; with_autosmall = true; with_synthclamp = true; }
-    if (v == "unsafedirect") { with_route = true; with_autosmall = true; with_phase = true; with_unsafedirect = true; }
+    else if (v == "pvaprobe") { with_route = true; with_phase = true; with_pvaprobe = true; }
+    else if (v == "initok") { with_route = true; with_phase = true; with_initok = true; }
+    else if (v == "synthclamp") { with_route = true; with_autosmall = true; with_synthclamp = true; }
+    else if (v == "unsafedirect") { with_route = true; with_autosmall = true; with_phase = true; with_unsafedirect = true; }
+    else {
+      std::cerr << "Unsupported chain test variant: " << v << '\n';
+      rclcpp::shutdown();
+      return 2;
+    }
   }
   if (with_tinyturn) with_terminal = true;
   // N=2 reaches the lowered arrival in this fixture; N=3 can restore the
@@ -414,14 +374,7 @@ int main(int argc, char **argv)
   // later declare then returns the override).
   {
     std::vector<rclcpp::Parameter> ovr;
-    ovr.emplace_back("manager/risk_model_mode", std::string("legacy"));
-    // zonepass0: 3-pass policy off -> pass stays 0 with zones present.
-    if (with_zonepass0 || with_baserefuse || with_wpzonepass0)
-      ovr.emplace_back("manager/zone_avoid_lexicographic", false);
-    // zonewall: block the OVER-THE-TOP escape (default vertical ratio
-    // 0.35 leaves a ~12 u ceiling the front end can climb past) so the
-    // wall is genuinely unavoidable and the soft passes must run.
-    if (with_transition || with_waypoints || with_transwp)
+    if (with_transition || with_transwp)
       ovr.emplace_back("transition/enable", true);
     // These four pin the flag OFF because that is the contract they test:
     // with no transition planner behind it, a commanded start outside the
@@ -437,14 +390,6 @@ int main(int argc, char **argv)
     if (with_initfail || with_initaccfail || with_initceiling ||
         with_pvaprobe)
       ovr.emplace_back("transition/enable", false);
-    if (with_zonewall) {
-      ovr.emplace_back("manager/risk_vertical_ratio", 3.0);
-      // ... and the terrain-shadow escape: with LOS masking on, ridge
-      // shadows carve INVISIBLE corridors through the wall and pass 1
-      // legitimately threads them. Whole-ellipsoid volumes make the wall
-      // airtight.
-      ovr.emplace_back("manager/risk_terrain_mask_enable", false);
-    }
     // [LEG-POLICY] The leg-junction split only exists where a corner fillet
     // is placed, and manager/corner_fillet_radius ships as 0.0 — fillets are
     // OFF by default. The first draft of `legtags` asserted the handover
@@ -566,32 +511,10 @@ int main(int argc, char **argv)
               << " mode\n";
 
   auto pm = std::make_shared<path_manager::PathManager>(node);
+  installEmptyRiskFixture(*pm);
   pm->initOptimizer();
   pm->deliverTrajToOptimizer();
   pm->setTerrainData(makeHillsMap());
-
-  // Optional zone on the first junction's nominal station (x=130 for 3
-  // segments): reach 5 + taper 30 forces the nudge but leaves the ±40%-span
-  // window (±40 u) enough room to clear.
-  if (with_zone) {
-    path_manager::RiskZone zone;
-    zone.center = Eigen::Vector3d(130.0, 150.0, 2.0);
-    zone.reach = 5.0;
-    zone.peak = 0.8;
-    pm->setRiskZonesRuntime({zone});
-    std::cout << "risk zone planted at (130, 150), reach 5\n";
-  }
-
-  // A zone away from the flight supplies nonzero canonical risk queries
-  // without changing the mission corridor. Low probes exercise the terrain
-  // grounding band affected by a profile's obstacle-clearance setting.
-  if (with_profilebaseline || with_profilefallback) {
-    path_manager::RiskZone zone;
-    zone.center = Eigen::Vector3d(60.0, 40.0, 2.0);
-    zone.reach = 24.0;
-    zone.peak = 0.8;
-    expect(pm->setRiskZonesRuntime({zone}), "profile risk fixture installed");
-  }
 
   auto log = std::make_unique<swarm_formation::LogManager>(
       "chain_experiment", "./logs/runtime", swarm_formation::LogManager::INFO);
@@ -756,512 +679,6 @@ int main(int argc, char **argv)
     expect(chain.segments() == 5,
            "segment count change reaches the second plan (no per-plan "
            "state leak)");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_waypoints) {
-    // [WPE] The measurement that matters: waypoints extracted from a REAL
-    // planned flight — transition + departure + cruise + arrival — flown
-    // by the benchmark follower against the REAL terrain and zone hooks.
-    // The synthetic harness pins the machinery; this one asks whether the
-    // launch-transition flight survives being encoded as waypoints.
-    namespace we = path_manager::waypoint_eval;
-    // Zones must actually EXIST or "zero hard-zone contacts" is a check on
-    // an empty list (review find: the first table reported zoneH=0 with no
-    // zones installed). Two avoidable zones flanking the corridor: the
-    // committed route goes around them, and a flown path that cuts corners
-    // would touch them.
-    {
-      std::vector<path_manager::RiskZone> zs;
-      path_manager::RiskZone z;
-      // Placed DOWNSTREAM of the transition's entry region (entry
-      // candidates sit near arc 50-115 u): zones that bend the route
-      // there rotate the entry tangents past what the v1 primitive
-      // family can capture, and the mission fails for a reason that has
-      // nothing to do with waypoints.
-      z.center = Eigen::Vector3d(225.0, 139.0, 2.0);
-      z.reach = 11.0;
-      z.peak = 0.7;
-      zs.push_back(z);
-      z.center = Eigen::Vector3d(285.0, 161.0, 2.0);
-      z.reach = 11.0;
-      z.peak = 0.7;
-      zs.push_back(z);
-      pm->setRiskZonesRuntime(zs);
-    }
-    const Eigen::Vector3d v32(1.6, 0.0, 1.0);   // 32 deg, out of cruise cone
-    const path_manager::PlanResult r =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_VECTOR, start_pos, v32, start_acc, false), goal, {});
-    expect(r.hasTrajectory(), "transition mission planned");
-    if (!r.hasTrajectory()) {
-      std::cout << "FAIL: " << failures << " failed check(s)\n";
-      return 1;
-    }
-    const poly_traj::Trajectory &flight = pm->executionTrajectory().traj;
-    const auto &spans = chain.lastPhaseSpans();
-    double um = 100.0, uz = 100.0;
-    node->get_parameter("optimization/dynamics_unit_xy_m", um);
-    node->get_parameter("optimization/dynamics_unit_z_m", uz);
-    we::FrameScale fscale;
-    fscale.unit_xy_m = um;
-    fscale.unit_z_m = uz;
-    const we::SourcePath src = we::buildSourcePath(flight, fscale);
-    expect(!src.empty(), "source path built from the planned flight");
-
-    const auto *dynp = pm->dynamicsParams();
-    expect(dynp != nullptr, "assumption parameter set available");
-    if (!dynp || src.empty()) {
-      std::cout << "FAIL: " << failures << " failed check(s)\n";
-      return 1;
-    }
-    we::FollowerParams fprm;
-    fprm.dyn = *dynp;
-
-    // REAL hooks: terrain from the DEM, zones from the committed policy
-    // snapshot. A lookup that fails voids the evaluation rather than
-    // assuming sea level.
-    const auto snap = pm->zonePolicySnapshot();
-    expect(snap.valid && snap.zones.size() >= 2,
-           "zone policy snapshot is valid and NON-EMPTY (a zero-contact "
-           "result on an empty list would prove nothing)");
-    we::SafetyHooks hooks;
-    hooks.min_agl_m = pm->minGoalAgl() * uz;
-    hooks.terrain_z = [&](double x_m, double y_m, double *e) {
-      double elev_u = 0.0;
-      if (!pm->terrainElevation(x_m / um, y_m / um, &elev_u)) return false;
-      if (e) *e = elev_u * uz;
-      return true;
-    };
-    hooks.zone_probe = [&](const Eigen::Vector3d &p_m) {
-      const Eigen::Vector3d p_u(p_m.x() / um, p_m.y() / um, p_m.z() / uz);
-      for (size_t i = 0; i < snap.zones.size(); ++i) {
-        switch (pm->zoneContact(snap, i, p_u)) {
-          case path_manager::PathManager::ZoneContactResult::CLEAR: break;
-          case path_manager::PathManager::ZoneContactResult::CONTACT:
-            if (snap.zones[i].disposition ==
-                path_manager::PathManager::ZoneDisposition::HARD_AVOID)
-              return path_manager::transition_phase::ZoneProbe::CONTACT_AUTHORED;
-            break;
-          default:
-            return path_manager::transition_phase::ZoneProbe::
-                STALE_OR_INVALID;
-        }
-      }
-      return path_manager::transition_phase::ZoneProbe::CLEAR;
-    };
-
-    we::FollowerStart fstart;
-    fstart.pos_m = src.pos_m.front();
-    fstart.vel_mps = src.vel_mps.front();
-    we::EvalParams ep;
-    ep.terminal_pos_gate_m = 1.5 * we::derivedAcceptRadius(fprm);
-    // A deviation tolerance so PASS means the path was REPRODUCED, not
-    // merely that the flight ended near the last waypoint with a
-    // plausible length (review find). No external requirement exists yet,
-    // so this is an EXPERIMENT PARAMETER at the follower's own capture
-    // scale — it gets replaced by a real corridor width when one is
-    // specified, the same way the section-8 jerk cap waits for the
-    // execution layer.
-    ep.max_xtrack_gate_m = we::derivedAcceptRadius(fprm);
-
-    // Continuous-reference baseline. Reported TWICE and labeled, because
-    // the lead time dominates both followers: matched-lead is the only
-    // apples-to-apples comparison against the waypoint rows (which use the
-    // default lead), while best-over-lead says what the law can do when
-    // its own aiming is tuned. Quoting the tuned number against fixed-lead
-    // rows was the review's finding.
-    double base_matched = -1.0, base_best = 1e18, best_lead = 0.0;
-    {
-      const auto rt = we::flyReferenceTrack(src, fstart, fprm);
-      const auto mt = we::evaluateReproduction(src, rt, *dynp, hooks, ep);
-      if (mt.measured) base_matched = mt.max_xtrack_m;
-    }
-    for (double lead : {0.5, 1.0, 2.0, 4.0}) {
-      auto p2 = fprm;
-      p2.lead_time_s = lead;
-      const auto rt = we::flyReferenceTrack(src, fstart, p2);
-      const auto mt = we::evaluateReproduction(src, rt, *dynp, hooks, ep);
-      if (mt.measured && mt.max_xtrack_m < base_best) {
-        base_best = mt.max_xtrack_m;
-        best_lead = lead;
-      }
-    }
-    const bool floor_ok = base_best < 1e17;
-    std::printf("[WPE] %s\n", we::scopeLabel());
-    std::printf("[WPE] source: production planner output on SYNTHETIC "
-                "harness terrain (makeHillsMap) — not a full-map mission\n");
-    std::printf("[WPE] planned flight: %.1f s, %d pieces, %.0f m, %zu "
-                "phase span(s)\n",
-                flight.getTotalDuration(), flight.getPieceNum(),
-                src.total_len_m, spans.size());
-    for (const auto &sp : spans)
-      std::printf("[WPE]   span %-10s t_end %.1f s\n", sp.name.c_str(),
-                  sp.t_end);
-    if (floor_ok)
-      std::printf("[WPE] continuous-reference baseline: %.1f m at the SAME "
-                  "lead as the rows (%.1f s), %.1f m at its own best lead "
-                  "(%.1f s). A BASELINE, not a bound — a waypoint list can "
-                  "beat it.\n",
-                  base_matched, fprm.lead_time_s, base_best, best_lead);
-    else
-      std::printf("[WPE] continuous-reference baseline: UNMEASURED\n");
-
-    std::printf("\nstrategy    N   maxXT[m]  rmsXT[m]  lenR   endErr[m] "
-                "minAGL[m] zoneH  verdict\n");
-    const auto row = [&](const char *name, const std::vector<we::Waypoint> &w) {
-      const auto ro = we::flyWaypoints3Dof(w, fstart, fprm);
-      const auto m = we::evaluateReproduction(src, ro, *dynp, hooks, ep);
-      if (!m.measured) {
-        std::printf("%-9s %3zu  n/a(%s)\n", name, w.size(),
-                    we::failName(m.fail));
-        return m;
-      }
-      std::printf("%-9s %3zu  %8.1f %8.1f  %5.3f %9.1f %9.1f %5d  %s\n",
-                  name, w.size(), m.max_xtrack_m, m.rms_xtrack_m,
-                  m.len_ratio, m.terminal_pos_err_m,
-                  m.agl_measured ? m.min_agl_m : -1.0,
-                  m.zone_measured ? m.zone_hard_contacts : -1,
-                  m.verdictName());
-      return m;
-    };
-    // Mandatory anchors: the exact state at every phase junction, taken
-    // from the polynomial rather than the nearest dense sample. The
-    // extractor merges them; the experiment below shows what they buy.
-    std::vector<we::Waypoint> anchors;
-    for (size_t i = 0; i + 1 < spans.size(); ++i)
-      anchors.push_back(
-          we::waypointAtTime(flight, fscale, src, spans[i].t_end));
-    const double anchor_sep = 2.0 * we::derivedAcceptRadius(fprm);
-
-    int completed = 0, full_pass = 0, zone_fail_rows = 0, best_n = 0;
-    bool best_uniform = true;
-    double best_dev = 1e18;
-    std::vector<we::Waypoint> best_set;
-    for (int n : {8, 16, 32, 64}) {
-      const auto wu = we::extractUniformArc(src, n).waypoints;
-      const auto wa = we::extractCurvatureAdaptive(src, n).waypoints;
-      const auto mu = row("uniform", wu);
-      const auto ma = row("adaptive", wa);
-      const std::pair<const we::ReproductionMetrics *,
-                      const std::vector<we::Waypoint> *>
-          rows[] = {{&mu, &wu}, {&ma, &wa}};
-      for (const auto &e : rows) {
-        if (!e.first->measured) continue;
-        ++completed;
-        // ONE row must satisfy terrain AND zone AND deviation together —
-        // counting them separately let different rows cover different
-        // gates (review find).
-        if (e.first->verdict() ==
-            we::ReproductionMetrics::Verdict::kPass)
-          ++full_pass;
-        if (e.first->zone_measured && e.first->zone_hard_contacts > 0)
-          ++zone_fail_rows;
-        // Best = lowest deviation among rows that actually PASSED. A
-        // row that violates a zone is not a candidate for the follow-up
-        // experiments no matter how small its deviation (review find).
-        if (e.first->verdict() == we::ReproductionMetrics::Verdict::kPass &&
-            e.first->max_xtrack_m < best_dev) {
-          best_dev = e.first->max_xtrack_m;
-          best_set = *e.second;
-          best_uniform = (e.first == &mu);
-          best_n = n;
-        }
-      }
-    }
-    std::printf("[WPE] best deviation %.1f m on a %.0f m flight (%.2f%%), "
-                "matched-lead baseline %.1f m, deviation gate %.1f m "
-                "(experiment parameter, not a validated requirement)\n",
-                best_dev, src.total_len_m,
-                100.0 * best_dev / std::max(1.0, src.total_len_m),
-                base_matched, ep.max_xtrack_gate_m);
-
-    expect(completed >= 6, "most waypoint sets fly the real flight");
-    expect(floor_ok, "the continuous-reference baseline is measurable");
-    expect(full_pass >= 1,
-           "at least ONE waypoint set passes terrain, zone AND deviation "
-           "in the SAME row (verdict PASS, safety measured not skipped)");
-    // The zone gate has to be able to FAIL something, or a table of
-    // passes proves only that nothing was ever at risk. Rows that cut
-    // corners near the installed zones do fail it — reported, not
-    // asserted, since which row cuts depends on the route.
-    std::printf("[WPE] rows failing on hard-zone contact: %d of %d\n",
-                zone_fail_rows, completed);
-    // The zone gate has to be provably capable of failing, or a table of
-    // passes only proves nothing was ever at risk. Three pins:
-    //  1. the SOURCE trajectory is clean (the planner did its job);
-    //  2. a rollout deliberately driven through a zone centre is caught
-    //     (deterministic — does not depend on which row cuts a corner);
-    //  3. the incidental row failures are reported for context.
-    {
-      int src_contacts = 0;
-      for (const auto &p_m : src.pos_m)
-        if (hooks.zone_probe(p_m) ==
-            path_manager::transition_phase::ZoneProbe::CONTACT_AUTHORED)
-          ++src_contacts;
-      expect(src_contacts == 0,
-             "the PLANNED trajectory itself never contacts a hard zone");
-
-      // A synthetic rollout straight through the first zone's centre.
-      we::RolloutResult probe;
-      probe.completed = true;
-      const Eigen::Vector3d zc(snap.zones[0].zone.center.x() * um,
-                               snap.zones[0].zone.center.y() * um,
-                               snap.zones[0].zone.center.z() * uz);
-      const int np = 200;
-      for (int i = 0; i <= np; ++i) {
-        const double u = static_cast<double>(i) / np;
-        probe.samples.push_back(we::RolloutSample{
-            u * src.total_time_s,
-            src.pos_m.front() + u * (zc - src.pos_m.front()),
-            Eigen::Vector3d(170.0, 0.0, 0.0), Eigen::Vector3d::Zero()});
-      }
-      probe.total_steps = np + 1;
-      const auto mprobe =
-          we::evaluateReproduction(src, probe, *dynp, hooks, ep);
-      expect(mprobe.zone_measured && mprobe.zone_hard_contacts > 0,
-             "a rollout driven through a zone centre IS caught by the "
-             "zone gate (the gate can fail, deterministically)");
-      expect(mprobe.verdict() != we::ReproductionMetrics::Verdict::kPass,
-             "a zone-contacting rollout never reads PASS");
-    }
-
-    // ---- phase junction stats: does the seam reproduce as well as the
-    // flight as a whole? The whole-flight maximum can hide a local spike
-    // exactly where the transition hands over.
-    if (!best_set.empty()) {
-      const auto rb = we::flyWaypoints3Dof(best_set, fstart, fprm);
-      bool phase_named = false;
-      for (const auto &sp : spans)
-        if (sp.name == "departure") phase_named = true;
-      std::printf("\n[WPE] junction windows (best set, +/-5 s). %s\n"
-                  "junction              t[s]   maxXT[m]  rmsXT[m]  "
-                  "posErr[m] spdErr[m/s]\n",
-                  phase_named
-                      ? "Phase labels applied."
-                      : "Phase handoff screening did not apply here (zones "
-                        "narrowed the calm windows), so the chain segments "
-                        "carry generic names — the transition handoff is "
-                        "still the first junction.");
-      double worst_junction = 0.0;
-      for (size_t i = 0; i + 1 < spans.size(); ++i) {
-        const double tj = spans[i].t_end;
-        const auto ws = we::windowStats(src, rb, tj - 5.0, tj + 5.0, tj);
-        if (!ws.measured) {
-          std::printf("%-20s %6.1f  n/a\n", spans[i].name.c_str(), tj);
-          continue;
-        }
-        std::printf("%-10s->%-8s %6.1f  %8.1f %8.1f %9.1f %10.2f\n",
-                    spans[i].name.c_str(), spans[i + 1].name.c_str(), tj,
-                    ws.max_xtrack_m, ws.rms_xtrack_m, ws.pos_err_at_t_m,
-                    ws.speed_err_at_t_mps);
-        worst_junction = std::max(worst_junction, ws.max_xtrack_m);
-      }
-      // Compared against the whole-flight ARC-MATCHED figure, because
-      // the window statistic is arc-matched too. The headline deviation is
-      // NEAREST-POINT and the two are different measurements — comparing
-      // them was apples to oranges (review find).
-      // Same implementation as the windows (dense sampling), so the two
-      // numbers are the same measurement — max_arcmatch_m samples only
-      // 101 fractions and would not be comparable (review find).
-      const auto w_all = we::windowStats(src, rb, 0.0, src.total_time_s,
-                                         0.5 * src.total_time_s);
-      const double whole_arc = w_all.measured ? w_all.max_xtrack_m : 0.0;
-      std::printf("[WPE] worst junction window %.1f m vs whole-flight "
-                  "arc-matched %.1f m (both arc-matched; the %.1f m "
-                  "headline is nearest-point and NOT comparable here)\n",
-                  worst_junction, whole_arc, best_dev);
-      expect(whole_arc > 0.0, "whole-flight arc-matched figure measurable");
-      expect(worst_junction <= 1.5 * std::max(whole_arc, 1.0),
-             "no junction window reproduces markedly worse than the flight "
-             "as a whole, on the SAME metric");
-
-      // The transition handoff showed a larger speed error than the other
-      // junctions. That is NOT evidence that the planner's handoff is
-      // loose — the source junction is C2 to 1e-13 by construction, and
-      // this number is a speed difference at matched PROGRESS, produced
-      // by the waypoint reproduction. The experiment that separates the
-      // two: force a waypoint exactly AT the junction arc and see whether
-      // the error follows the waypoint (reproduction artifact) or stays
-      // (something in the handoff itself).
-      if (!anchors.empty()) {
-        // Same base set, anchors merged by the EXTRACTOR (not by hand):
-        // the anchored variant is what a caller would actually get.
-        // Through the REAL extractor API — a broken mergeAnchors must
-        // fail this regression, not be masked by a test-local
-        // reimplementation (review find: the loop used to live here).
-        // TWO budgets, because they answer different questions:
-        //   equal  : n unchanged, so anchors DISPLACE automatic points —
-        //            isolates placement, and exposes what the
-        //            displacement costs;
-        //   raised : n + anchors, so the automatic set is untouched —
-        //            what a caller would actually ship.
-        const auto extract = [&](int n, const std::vector<we::Waypoint> &a) {
-          const auto e =
-              best_uniform
-                  ? we::extractUniformArc(src, n, a, anchor_sep)
-                  : we::extractCurvatureAdaptive(src, n, 4.0, 1e-4, a,
-                                                 anchor_sep);
-          expect(e.ok(), std::string("anchored extraction ok (") +
-                             we::extractStatusName(e.status) + " " +
-                             e.reason + ")");
-          return e.waypoints;
-        };
-        const std::vector<we::Waypoint> forced = extract(best_n, anchors);
-        const std::vector<we::Waypoint> raised =
-            extract(best_n + static_cast<int>(anchors.size()), anchors);
-        const auto rf = we::flyWaypoints3Dof(forced, fstart, fprm);
-        const auto mf = we::evaluateReproduction(src, rf, *dynp, hooks, ep);
-        const double tj = spans[0].t_end;
-        const auto wf = we::windowStats(src, rf, tj - 5.0, tj + 5.0, tj);
-        const auto w0 = we::windowStats(src, rb, tj - 5.0, tj + 5.0, tj);
-        if (wf.measured && w0.measured)
-          std::printf("[WPE] phase anchors via the extractor at the SAME "
-                      "budget (%zu -> %zu waypoints, n=%d): transition "
-                      "junction maxXT %.1f -> %.1f m, spdErr %.2f -> %.2f "
-                      "m/s | whole flight %s\n",
-                      best_set.size(), forced.size(), best_n,
-                      w0.max_xtrack_m, wf.max_xtrack_m,
-                      w0.speed_err_at_t_mps, wf.speed_err_at_t_mps,
-                      mf.verdictName());
-        expect(wf.measured && w0.measured,
-               "the anchored set flies and both junction windows measure");
-        const auto rr2 = we::flyWaypoints3Dof(raised, fstart, fprm);
-        const auto mr = we::evaluateReproduction(src, rr2, *dynp, hooks, ep);
-        const auto wr = we::windowStats(src, rr2, tj - 5.0, tj + 5.0, tj);
-        std::printf("[WPE]   equal budget  (%zu wp): %s, maxXT %.1f m, "
-                    "minAGL %.1f m, zoneH %d\n"
-                    "[WPE]   raised budget (%zu wp): %s, maxXT %.1f m, "
-                    "minAGL %.1f m, zoneH %d\n",
-                    forced.size(), mf.verdictName(),
-                    mf.measured ? mf.max_xtrack_m : -1.0,
-                    mf.agl_measured ? mf.min_agl_m : -1.0,
-                    mf.zone_measured ? mf.zone_hard_contacts : -1,
-                    raised.size(), mr.verdictName(),
-                    mr.measured ? mr.max_xtrack_m : -1.0,
-                    mr.agl_measured ? mr.min_agl_m : -1.0,
-                    mr.zone_measured ? mr.zone_hard_contacts : -1);
-        // NOT asserted: that the equal-budget anchored set passes. It may
-        // not, and the measurement says why — anchors displace automatic
-        // waypoints, and the sparser remainder can lose safety margin
-        // elsewhere. Anchors are not free at fixed count; a caller raises
-        // the budget instead of displacing. That IS asserted:
-        expect(mr.verdict() == we::ReproductionMetrics::Verdict::kPass,
-               "with the budget raised by the anchor count, the anchored "
-               "set passes terrain, zone AND deviation");
-        expect(mr.zone_hard_contacts == 0 && mr.gate_agl_pass,
-               "the raised-budget anchored set keeps zone and terrain "
-               "clearance");
-        // What an anchor promises is an ABSOLUTE one: it pins position,
-        // time and speed magnitude at the junction, so the reproduced
-        // speed there lands near the source's. kAnchoredSpdErrMax is 1% of
-        // the ~200 m/s cruise; measured anchored values sit near 0.9 m/s.
-        //
-        // This used to be written as "anchored < 0.5 x unanchored", which
-        // silently assumed the unanchored layout leaves a LARGE error at
-        // the junction to begin with. That assumption was an artifact of
-        // where the automatic waypoints happened to fall: when a junction
-        // moves, the curvature-weighted layout shifts with it, and an
-        // unanchored point landing near the junction already drives the
-        // error down (measured: unanchored 9.24 m/s before the junction
-        // selection fix, 0.43 m/s after — same fixture, same tj, same
-        // strategy and budget). A ratio cannot be met when there is
-        // nothing left to halve, so the ratio form is kept below only
-        // where its precondition actually holds.
-        constexpr double kAnchoredSpdErrMax = 2.0;  // m/s
-        if (wr.measured && w0.measured) {
-          expect(wr.speed_err_at_t_mps < kAnchoredSpdErrMax,
-                 "the junction anchor works at the raised budget too (speed "
-                 "pinned at the junction)");
-          if (w0.speed_err_at_t_mps >= kAnchoredSpdErrMax)
-            expect(wr.speed_err_at_t_mps < 0.5 * w0.speed_err_at_t_mps,
-                   "and where the unanchored layout DOES leave a material "
-                   "junction speed error, the raised-budget anchor halves it");
-        }
-        expect(forced.size() <= best_set.size(),
-               "anchors consumed the budget (equal-count comparison, not "
-               "extra waypoints)");
-        // Every junction must literally be in the delivered list.
-        int found = 0;
-        for (const auto &a : anchors)
-          for (const auto &w : forced)
-            if (std::abs(w.src_arc_m - a.src_arc_m) <= 1e-9 &&
-                (w.pos_m - a.pos_m).norm() < 1e-9) {
-              ++found;
-              break;
-            }
-        expect(found == static_cast<int>(anchors.size()),
-               "every phase junction survives into the delivered waypoint "
-               "list, verbatim");
-        // Same reasoning as the raised-budget check above. The claim being
-        // pinned is that the junction speed error lives in the ENCODING,
-        // not in the handoff: the source junction is C2 to 1e-13, and the
-        // reproduced error tracks where the waypoints sit. An anchor that
-        // holds the error near zero demonstrates that in either regime;
-        // the halving is only demonstrable when the unanchored layout left
-        // a material error there.
-        if (wf.measured && w0.measured) {
-          expect(wf.speed_err_at_t_mps < kAnchoredSpdErrMax,
-                 "a junction anchor holds the junction speed error down "
-                 "(the encoding was the gap, not the handoff)");
-          if (w0.speed_err_at_t_mps >= kAnchoredSpdErrMax)
-            expect(wf.speed_err_at_t_mps < 0.5 * w0.speed_err_at_t_mps,
-                   "and it materially reduces a large unanchored junction "
-                   "speed error at equal budget");
-        }
-        int found_r = 0;
-        for (const auto &a : anchors)
-          for (const auto &w : raised)
-            if (std::abs(w.src_arc_m - a.src_arc_m) <= 1e-9) {
-              ++found_r;
-              break;
-            }
-        expect(found_r == static_cast<int>(anchors.size()),
-               "the raised-budget set carries every junction too");
-      }
-
-      // ---- speed-channel ablation: does the output schema need speed?
-      std::vector<we::Waypoint> pos_only = best_set;
-      for (auto &w : pos_only) w.speed_mps = 0.0;   // follower cruises
-      const auto rp = we::flyWaypoints3Dof(pos_only, fstart, fprm);
-      const auto mp = we::evaluateReproduction(src, rp, *dynp, hooks, ep);
-      const auto mb = we::evaluateReproduction(src, rb, *dynp, hooks, ep);
-      std::printf("\n[WPE] speed-channel ablation (same waypoint "
-                  "positions)\n");
-      const auto abl = [&](const char *tag, const we::ReproductionMetrics &m) {
-        if (!m.measured) {
-          std::printf("%-16s n/a(%s)\n", tag, we::failName(m.fail));
-          return;
-        }
-        std::printf("%-16s maxXT %7.1f m  durRatio %5.3f  timeSkew %6.1f s "
-                    " endErr %6.1f m  %s\n", tag, m.max_xtrack_m,
-                    m.duration_ratio, m.max_time_skew_s,
-                    m.terminal_pos_err_m, m.verdictName());
-      };
-      abl("position+speed", mb);
-      abl("position only", mp);
-      expect(mb.measured, "position+speed set flies");
-      expect(mp.measured, "position-only set flies (both arms measured, or "
-                          "the comparison is one-sided)");
-      // Not asserted which wins on deviation — the ablation is about the
-      // TIMING channel, and the numbers decide the schema rather than a
-      // prior belief deciding them. Note what the result does and does
-      // NOT say: it shows timing information is needed, not that SPEED
-      // specifically is. A per-waypoint arrival time would carry the same
-      // information; which encoding the consumer accepts is the open
-      // question.
-      if (mb.measured && mp.measured)
-        std::printf("[WPE] dropping the speed channel: deviation %+.1f m, "
-                    "duration ratio %+.3f, time skew %+.1f s. Position is "
-                    "required; TIMING must be carried somehow (leg speed "
-                    "or arrival time) if schedule matters.\n",
-                    mp.max_xtrack_m - mb.max_xtrack_m,
-                    mp.duration_ratio - mb.duration_ratio,
-                    mp.max_time_skew_s - mb.max_time_skew_s);
-    }
-
     rclcpp::shutdown();
     if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
     std::cout << "FAIL: " << failures << " failed check(s)\n";
@@ -1501,440 +918,6 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  if (with_zonesnapshot) {
-    using ZD = path_manager::PathManager::ZoneDisposition;
-    using ZC = path_manager::PathManager::ZoneContactResult;
-    // (a) an AVOIDABLE zone off to the side of the route -> HARD_AVOID,
-    // and the structured contact result agrees with the searcher's own
-    // hard-volume judgment (not the smooth risk tail).
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(130.0, 180.0, 2.0);
-    z.reach = 8.0;
-    z.peak = 0.8;
-    pm->setRiskZonesRuntime({z});
-    const path_manager::PlanResult r1 =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r1.hasTrajectory(), "plan with an avoidable zone succeeds");
-    const auto snap = pm->zonePolicySnapshot();
-    expect(snap.valid, "snapshot valid after a 3-pass search");
-    expect(snap.zones.size() == 1 &&
-               snap.zones[0].disposition == ZD::HARD_AVOID,
-           "avoidable zone -> HARD_AVOID");
-    expect(pm->zoneContact(snap, 0, z.center) == ZC::CONTACT,
-           "zone centre -> CONTACT (searcher's hard-exclusion judgment)");
-    expect(pm->zoneContact(snap, 0, Eigen::Vector3d(30.0, 150.0, 3.0)) ==
-               ZC::CLEAR,
-           "mission start -> CLEAR");
-    double exposure = -1.0;
-    expect(pm->zoneExposureRaw(snap, 0, z.center, &exposure) &&
-               exposure > 0.0,
-           "raw smooth exposure available separately from contact");
-    // Boundary pins for the contact gate: the standard is the search's
-    // OWN hard-exclusion volume (1.05x + vis>0.35), not the nominal
-    // 1.0x rim — a point in the standoff shell must read CONTACT.
-    // (A visibility-band pin (0.35 < vis <= 0.5) needs a deterministic
-    // terrain-shadow point this DEM harness cannot promise — the shared
-    // primitive is the guarantee there.)
-    // Probe from the SNAPSHOT's shape copy (the derived zone: AGL mode
-    // re-bases center.z on the DEM), exactly as the generator will.
-    const path_manager::RiskZone &zderived = snap.zones[0].zone;
-    const Eigen::Vector3d shell =
-        zderived.center + Eigen::Vector3d(zderived.reach * 1.02, 0.0, 0.0);
-    expect(pm->zoneContact(snap, 0, shell) == ZC::CONTACT,
-           "standoff shell (q=1.02) -> CONTACT, same standard as a route");
-    const Eigen::Vector3d beyond =
-        zderived.center + Eigen::Vector3d(zderived.reach * 1.10, 0.0, 0.0);
-    expect(pm->zoneContact(snap, 0, beyond) == ZC::CLEAR,
-           "beyond the standoff (q=1.10) -> CLEAR");
-    // (b) SAME zone list, new plan with the goal INSIDE the zone: the
-    // dispositions are per-plan state, so the OLD snapshot must go STALE
-    // even though no zone data changed (policy epoch, review find).
-    const Eigen::Vector3d goal_in_zone(130.0, 180.0, 2.2);
-    const path_manager::PlanResult r2 = chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), {goal_in_zone}, {});
-    expect(r2.hasTrajectory(), "re-plan into the zone succeeds");
-    expect(pm->zoneContact(snap, 0, z.center) == ZC::STALE,
-           "same-list re-plan makes the old snapshot STALE (epoch)");
-    const auto snap2 = pm->zonePolicySnapshot();
-    expect(snap2.valid && snap2.zones.size() == 1 &&
-               snap2.zones[0].disposition == ZD::SOFT_ENDPOINT,
-           "goal-contained zone -> SOFT_ENDPOINT");
-    // (c) zone-list change: snapshot taken BEFORE the next search reads
-    // INVALID (the searcher still holds the previous binding), and the
-    // pre-change snapshot is STALE.
-    path_manager::RiskZone z2 = z;
-    z2.center = Eigen::Vector3d(200.0, 150.0, 2.0);
-    pm->setRiskZonesRuntime({z2});
-    expect(pm->zoneContact(snap2, 0, z.center) == ZC::STALE,
-           "zone-list change makes the previous snapshot STALE");
-    const auto snap3 = pm->zonePolicySnapshot();
-    expect(!snap3.valid,
-           "snapshot between zone change and next search is INVALID");
-    expect(pm->zoneContact(snap3, 0, z2.center) == ZC::INVALID,
-           "contact on an INVALID snapshot says INVALID, never CLEAR");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_zonewall) {
-    using ZD = path_manager::PathManager::ZoneDisposition;
-    // A WALL of overlapping zones spanning the corridor's full height,
-    // NOT containing start or goal (a single giant circle swallowed both
-    // endpoints and read as an exemption — fixture lesson). Pass 1 finds
-    // no zone-free route, pass 2 crosses where exposure is least, pass 3
-    // re-hardens the zones the crossing did not need: the crossed zones
-    // must read SOFT (UNAVOIDABLE at pass 3, FALLBACK at pass 2), never
-    // HARD_AVOID.
-    // A straight wall kept losing to the planning grid's true extent (the
-    // pass-1 probe legally went around at y=344, then y=463 — the domain
-    // is far larger than the DEM's nominal 360x300). Topology beats
-    // extent: a RING around the goal cannot be circumnavigated, so every
-    // route must cross it.
-    std::vector<path_manager::RiskZone> wall;
-    const Eigen::Vector3d ring_c(330.0, 150.0, 1.0);
-    const double ring_r = 60.0;
-    for (int k = 0; k < 12; ++k) {
-      const double a = 2.0 * M_PI * k / 12.0;
-      path_manager::RiskZone z;
-      z.center = ring_c + Eigen::Vector3d(ring_r * std::cos(a),
-                                          ring_r * std::sin(a), 0.0);
-      z.reach = 30.0;
-      z.peak = 0.4;
-      wall.push_back(z);
-    }
-    pm->setRiskZonesRuntime(wall);
-    const path_manager::PlanResult r =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r.hasTrajectory(), "plan through the unavoidable wall succeeds");
-    const int pass = pm->zoneAvoidPassNow();
-    std::cout << "zonewall: zone-avoid pass " << pass << "\n";
-    // diagnostics: did the overrides land, and does the committed route
-    // touch any wall volume under the snapshot's own contact judgment?
-    double vr = -1.0; bool mask = true;
-    node->get_parameter("manager/risk_vertical_ratio", vr);
-    node->get_parameter("manager/risk_terrain_mask_enable", mask);
-    std::cout << "zonewall: vertical_ratio=" << vr << " mask="
-              << (mask ? "on" : "off") << "\n";
-    const auto snap = pm->zonePolicySnapshot();
-    expect(snap.valid, "snapshot valid after the wall search");
-    expect(snap.zones.size() == wall.size(), "all wall zones in snapshot");
-    expect(pass >= 2, "search actually needed the soft passes");
-    int soft_unavoid = 0, soft_fallback = 0, hard = 0;
-    for (const auto &e : snap.zones) {
-      if (e.disposition == ZD::SOFT_UNAVOIDABLE) ++soft_unavoid;
-      else if (e.disposition == ZD::SOFT_FALLBACK) ++soft_fallback;
-      else if (e.disposition == ZD::HARD_AVOID) ++hard;
-    }
-    std::cout << "zonewall: dispositions unavoid=" << soft_unavoid
-              << " fallback=" << soft_fallback << " hard=" << hard << "\n";
-    {
-      const auto &route = pm->lastCommittedRoute();
-      int contact_pts = 0;
-      for (const auto &v : route)
-        for (size_t zi = 0; zi < snap.zones.size(); ++zi)
-          if (pm->zoneContact(snap, zi, v) ==
-              path_manager::PathManager::ZoneContactResult::CONTACT) {
-            ++contact_pts;
-            break;
-          }
-      std::cout << "zonewall: route vertices in contact " << contact_pts
-                << "/" << route.size() << "\n";
-
-
-    }
-    expect(soft_unavoid + soft_fallback >= 1,
-           "the needed crossing is SOFT (UNAVOIDABLE/FALLBACK), never "
-           "HARD_AVOID");
-    expect(pass == 3 && soft_unavoid >= 2 && hard >= 1,
-           "overlap crossing releases BOTH members and pass 3 re-hardens "
-           "the rest (first-hit marking collapsed this ring to the "
-           "all-soft pass 2)");
-    if (pass == 3)
-      expect(soft_fallback == 0,
-             "pass 3: only the needed crossings stay soft (no fallback "
-             "labels)");
-
-    // Stage 2 — pass 3 with a disposition MIX: three circles enclosing the
-    // goal in their curvilinear-triangle hole. A crossing threads ONE
-    // circle's body, so pass 3 re-hardens the other two: expect
-    // SOFT_UNAVOIDABLE for the crossed and HARD_AVOID for the rest.
-    std::vector<path_manager::RiskZone> tri;
-    for (int k = 0; k < 3; ++k) {
-      const double a = M_PI / 2.0 + 2.0 * M_PI * k / 3.0;
-      path_manager::RiskZone z;
-      z.center = ring_c + Eigen::Vector3d(50.0 * std::cos(a),
-                                          50.0 * std::sin(a), 0.0);
-      z.reach = 45.0;
-      z.peak = 0.4;
-      tri.push_back(z);
-    }
-    pm->setRiskZonesRuntime(tri);
-    const path_manager::PlanResult r3 =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r3.hasTrajectory(), "triangle-enclosure plan succeeds");
-    const int pass3 = pm->zoneAvoidPassNow();
-    const auto snap3 = pm->zonePolicySnapshot();
-    int t_unavoid = 0, t_hard = 0, t_fb = 0;
-    for (const auto &e : snap3.zones) {
-      if (e.disposition == ZD::SOFT_UNAVOIDABLE) ++t_unavoid;
-      else if (e.disposition == ZD::HARD_AVOID) ++t_hard;
-      else if (e.disposition == ZD::SOFT_FALLBACK) ++t_fb;
-    }
-    std::cout << "zonewall: triangle pass " << pass3 << " unavoid="
-              << t_unavoid << " hard=" << t_hard << " fallback=" << t_fb
-              << "\n";
-    expect(pass3 >= 2, "triangle enclosure needed the soft passes too");
-    if (pass3 == 3) {
-      expect(t_unavoid >= 1 && t_hard >= 1,
-             "pass 3 mixes SOFT_UNAVOIDABLE (crossed) with re-hardened "
-             "HARD_AVOID");
-    } else {
-      expect(t_fb == 3, "pass 2: all three read SOFT_FALLBACK");
-    }
-
-    // Stage 3 — deterministic pass-2 SOFT_FALLBACK: a POROUS ring. Six
-    // zones leave 1 u rim gaps the zero-risk soft geodesic threads, so
-    // the crossed set stays empty; but the hard field's inflated standoff
-    // (1.05 x reach) seals those gaps, so pass 3 (== pass 1 field) cannot
-    // connect and the search must settle on the all-soft pass 2.
-    std::vector<path_manager::RiskZone> porous;
-    for (int k = 0; k < 6; ++k) {
-      const double a = 2.0 * M_PI * k / 6.0;
-      path_manager::RiskZone z;
-      z.center = ring_c + Eigen::Vector3d(60.0 * std::cos(a),
-                                          60.0 * std::sin(a), 0.0);
-      z.reach = 29.5;
-      z.peak = 0.4;
-      porous.push_back(z);
-    }
-    pm->setRiskZonesRuntime(porous);
-    const path_manager::PlanResult r4 =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r4.hasTrajectory(), "porous-ring plan succeeds");
-    const int pass4 = pm->zoneAvoidPassNow();
-    const auto snap4 = pm->zonePolicySnapshot();
-    int p_fb = 0, p_other = 0;
-    for (const auto &e : snap4.zones) {
-      if (e.disposition == ZD::SOFT_FALLBACK) ++p_fb;
-      else if (e.disposition != ZD::SOFT_ENDPOINT) ++p_other;
-    }
-    std::cout << "zonewall: porous pass " << pass4 << " fallback=" << p_fb
-              << " other=" << p_other << "\n";
-    expect(pass4 == 2, "sealed gaps force the all-soft pass 2");
-    expect(p_fb == 6 && p_other == 0,
-           "pass 2: every non-endpoint zone reads SOFT_FALLBACK");
-    // The whole-flight evaluation must agree with the policy it was handed.
-    // With every zone SOFT_FALLBACK the crossing is what the 3-pass DECIDED
-    // to do, so the flight may touch zone volume and still be clean — the
-    // HARD counter has to stay at zero. Counting containment instead of
-    // disposition reported 3 "hard contacts" on exactly this shape and
-    // called a permitted crossing a safety breach.
-    const auto &fvp = chain.lastFlightVerdict();
-    expect(fvp.evaluated, "the porous-ring flight was actually evaluated");
-    expect(fvp.policy_measurable,
-           "a valid pass-2 snapshot is measurable");
-    expect(fvp.zone_hard_n == 0,
-           "a pass-2 all-soft crossing counts ZERO hard contacts");
-    expect(fvp.zone_soft_n > 0,
-           "...and the crossing IS counted as soft — a zero here would mean "
-           "the check never ran, which the old log-string form could not "
-           "tell apart from success");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_zonemultileg) {
-    using ZC = path_manager::PathManager::ZoneContactResult;
-    // A multi-waypoint mission runs one segment search per leg; each leg
-    // rewrites the searcher's whole policy state, so the snapshot after
-    // such a plan describes only the LAST leg. Publishing that as
-    // plan-wide policy is fail-open (a zone an earlier leg hard-avoided
-    // could read soft) — the contract is fail-closed: INVALID.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(130.0, 180.0, 2.0);
-    z.reach = 8.0;
-    z.peak = 0.8;
-    pm->setRiskZonesRuntime({z});
-    const bool ok = pm->planGlobalTraj(
-        mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos,
-               start_vel, start_acc),
-        {Eigen::Vector3d(180.0, 80.0, 3.0), goal[0]});
-    expect(ok, "two-leg mission plans");
-    const auto snap = pm->zonePolicySnapshot();
-    expect(!snap.valid, "multi-leg epoch -> snapshot INVALID (fail-closed)");
-    expect(pm->zoneContact(snap, 0, z.center) == ZC::INVALID,
-           "contact through a multi-leg snapshot reads INVALID");
-    // A fresh SINGLE-goal search restores validity on the same zone list.
-    const path_manager::PlanResult r1 =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r1.hasTrajectory(), "single-goal replan succeeds");
-    const auto snap2 = pm->zonePolicySnapshot();
-    expect(snap2.valid, "single-goal epoch -> snapshot valid again");
-
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_hardpen) {
-    using ZD = path_manager::PathManager::ZoneDisposition;
-    using ZC = path_manager::PathManager::ZoneContactResult;
-    // A zone far from the route, so a NORMAL plan avoids it and the 3-pass
-    // leaves it HARD_AVOID on a VALID snapshot. Then a flight is synthesised
-    // straight THROUGH its centre and handed to the evaluator: the planner
-    // will not build such a trajectory, which is exactly why the refusal
-    // branch needs one made by hand. Without this the "hard contact refuses
-    // the flight" path ships untested.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(180.0, 120.0, 3.0);
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-    const path_manager::PlanResult r0 =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r0.hasTrajectory(), "the avoiding plan itself succeeds");
-    const auto snap = pm->zonePolicySnapshot();
-    expect(snap.valid, "snapshot is VALID (the policy really ran)");
-    const bool is_hard = !snap.zones.empty() &&
-                         snap.zones[0].disposition == ZD::HARD_AVOID;
-    expect(is_hard, "an unneeded zone stays HARD_AVOID");
-    expect(pm->zoneContact(snap, 0, z.center) == ZC::CONTACT,
-           "the zone centre reads CONTACT on this snapshot");
-
-    // Straight line through the zone centre. The SPEED matters: 120 u in
-    // 120 s is 1.0 u/s = 100 m/s, below the 122 m/s cruise minimum, so such
-    // a flight is unflyable on no_cruise ALONE and the test would keep
-    // passing if the hard-zone condition were later dropped from
-    // unflyable(). 60 u per 40 s piece is 1.5 u/s = 150 m/s — inside the
-    // band — which leaves the hard contact as the only cause available.
-    const Eigen::Vector3d a(z.center.x() - 60.0, z.center.y(), z.center.z());
-    const Eigen::Vector3d b(z.center.x() + 60.0, z.center.y(), z.center.z());
-    const auto seg = [&](double f0, double f1) {
-      Eigen::Matrix<double, 3, 6> c = Eigen::Matrix<double, 3, 6>::Zero();
-      const Eigen::Vector3d p0 = a + f0 * (b - a);
-      const Eigen::Vector3d p1 = a + f1 * (b - a);
-      c.col(5) = p0;                 // constant term
-      c.col(4) = (p1 - p0) / 40.0;   // linear over the 40 s piece
-      return c;
-    };
-    const poly_traj::Trajectory through(
-        std::vector<double>{40.0, 40.0},
-        std::vector<poly_traj::CoefficientMat>{seg(0.0, 0.5), seg(0.5, 1.0)});
-    const auto fv = chain.evaluateFlightForTest(
-        through, {{through.getTotalDuration(),
-                   path_manager::SegmentChainPlanner::PhaseKind::CRUISE,
-                   "synthetic"}});
-    expect(fv.evaluated, "the synthetic flight was evaluated");
-    // Every OTHER unflyable cause must be absent, or "unflyable" below says
-    // nothing about the hard zone.
-    expect(!fv.underground, "the synthetic flight does not clip terrain");
-    expect(!fv.no_cruise, "...and it does reach cruise speed");
-    expect(fv.policy_measurable, "...on a snapshot that IS measurable");
-    expect(fv.zone_hard_n > 0,
-           "a flight through a HARD_AVOID volume counts hard contacts");
-    expect(fv.unflyable(),
-           "and THAT alone makes it unflyable — the hard contact is the only "
-           "cause left standing");
-
-    // The verdict must also reach the caller as a refusal. Detecting a hard
-    // contact and then returning it as a gradeable degradation would be the
-    // original defect wearing a new number.
-    // Store it first, the way an earlier stage would have. ReplanFSM
-    // executes local_traj on (duration > 0 && start_time > 0) alone
-    // (replan_fsm.cpp:461), so those two fields ARE the executability
-    // contract — and both must be non-zero going in, or the assertion
-    // below would pass against a default-constructed slot.
-    path_manager::PlanningComputation fixture;
-    fixture.status = path_manager::PlanResult::success();
-    fixture.recordProduct({through, through, 100.0, 100.0});
-    expect(pm->applyPlanningComputation(
-               pm->sealPlanningComputation(std::move(fixture))).applied,
-           "fixture trajectory is adopted through the execution boundary");
-    expect(pm->executionTrajectory().duration > 0.0 &&
-               pm->executionTrajectory().start_time > 0.0,
-           "the trajectory really is executable before the gate runs");
-    const auto pr = chain.verdictResultForTest(fv);
-    expect(!pr.hasTrajectory(), "a hard contact FAILS the plan");
-    expect(pr.reason == path_manager::PlanReason::STITCHED_FLIGHT_UNSAFE,
-           "...as STITCHED_FLIGHT_UNSAFE, not an envelope budget");
-    expect(pm->executionTrajectory().duration == 0.0 &&
-               pm->executionTrajectory().start_time == 0.0,
-           "...and the stored trajectory stops being executable");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_legpolicy) {
-    using ZD = path_manager::PathManager::ZoneDisposition;
-    // [LEG-POLICY] step 1: each leg's policy is captured while THAT leg's
-    // search owns the searcher, so a multi-leg mission has one policy per
-    // leg instead of the last leg's policy published as plan-wide.
-    //
-    // The zone sits at the MISSION GOAL. Leg 1 ends inside it, so its
-    // policy must be SOFT_ENDPOINT — you may not avoid a zone you are told
-    // to arrive in. Leg 0 neither starts nor ends there, so the same zone is
-    // HARD_AVOID for it. That difference is the whole reason per-leg policy
-    // exists: a plan-wide snapshot has to pick one and is wrong for the
-    // other.
-    //
-    // The waypoint itself must be OUTSIDE the zone — the first draft put the
-    // zone on the intermediate waypoint, which is leg 1's START, so both
-    // legs saw an endpoint and the asymmetry never arose.
-    const Eigen::Vector3d mid(180.0, 80.0, 3.0);
-    path_manager::RiskZone z;
-    z.center = goal[0];
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-
-    const bool ok = pm->planGlobalTraj(
-        mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos,
-               start_vel, start_acc),
-        {mid, goal[0]});
-    expect(ok, "the two-leg mission plans");
-
-    const auto &legs = pm->legPolicySnapshots();
-    expect(legs.size() == 2,
-           "one policy per leg was captured, not one for the mission");
-    if (legs.size() == 2) {
-      expect(legs[0].leg == 0 && legs[1].leg == 1,
-             "...in leg order");
-      expect(legs[0].search_serial != legs[1].search_serial,
-             "...each with its own search serial (no double-write)");
-      expect(legs[0].policy.valid && legs[1].policy.valid,
-             "...and each is valid for ITS leg");
-      expect(legs[0].policy.zones.size() == 1 &&
-                 legs[1].policy.zones.size() == 1,
-             "...describing the one zone installed");
-      if (!legs[0].policy.zones.empty() && !legs[1].policy.zones.empty()) {
-        const auto d0 = legs[0].policy.zones[0].disposition;
-        const auto d1 = legs[1].policy.zones[0].disposition;
-        std::cout << "[LEG-POLICY] leg0=" << static_cast<int>(d0)
-                  << " leg1=" << static_cast<int>(d1) << "\n";
-        expect(d1 == ZD::SOFT_ENDPOINT,
-               "leg 1 ends INSIDE the zone -> SOFT_ENDPOINT");
-        expect(d0 != ZD::SOFT_ENDPOINT,
-               "leg 0 neither starts nor ends there -> not SOFT_ENDPOINT");
-        expect(d0 != d1,
-               "...the SAME zone has different dispositions per leg, which "
-               "is what a plan-wide snapshot cannot express");
-      }
-    }
-    // The plan-wide snapshot must STILL refuse this mission — its rule is
-    // not relaxed by the existence of per-leg capture.
-    expect(!pm->zonePolicySnapshot().valid,
-           "the plan-wide snapshot is still INVALID for a multi-leg epoch");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
   if (with_envchange) {
     // [ENV-CHANGE] An obstacle that arrives AFTER take-off.
     //
@@ -2035,14 +1018,6 @@ int main(int argc, char **argv)
       pm->clearDynamicObstacles();
       const uint64_t rev2 = pm->environmentRevision();
       expect(rev2 > rev1, "...clearing obstacles moves it too");
-      path_manager::RiskZone zz;
-      zz.center = Eigen::Vector3d(700.0, 700.0, 3.0);
-      zz.reach = 5.0;
-      zz.peak = 0.5;
-      pm->setRiskZonesRuntime({zz});
-      expect(pm->environmentRevision() > rev2,
-             "...and so does a zone change");
-      pm->setRiskZonesRuntime({});
     }
 
     // (2) An obstacle far off the route -> still kept.
@@ -2530,176 +1505,6 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  if (with_legfail) {
-    // [LEG-POLICY] A leg whose SEARCH fails leaves NOTHING behind.
-    //
-    // This is the case the capture reordering was written for, and until the
-    // front end validated its own extracted route it could not be reached
-    // from here at all: out-of-map waypoints clamp and reach the goal, an
-    // obstacle clearance the empty SDF cannot satisfy was ignored, and a
-    // dynamic wall was routed through rather than refused. With
-    // [FM2-OCCUPANCY] in place the clearance demand below is honoured, the
-    // geodesic is discarded, and the search genuinely fails — so the
-    // fail-closed behaviour is finally observable instead of merely written
-    // down.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(600.0, 600.0, 3.0);   // off the route
-    z.reach = 15.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-    const Eigen::Vector3d mid(180.0, 80.0, 3.0);
-    const auto head = [&]() {
-      return mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos,
-                    start_vel, start_acc);
-    };
-
-    // A good two-leg plan first, so there IS something to be left standing.
-    pm->setObstacleClearance(0.7);
-    expect(pm->planGlobalTraj(head(), {mid, goal[0]}),
-           "a two-leg mission plans");
-    expect(pm->legPolicySnapshots().size() == 2 &&
-               !pm->lastPieceLeg().empty() &&
-               !pm->lastCommittedRouteEdgeLeg().empty(),
-           "...leaving captures, a piece map and route tags behind it");
-
-    pm->setObstacleClearance(500.0);   // nothing can satisfy this
-    const bool ok = pm->planGlobalTraj(head(), {mid, goal[0]});
-    std::cout << "[LEG-FAIL] plan=" << (ok ? 1 : 0)
-              << " legs=" << pm->legPolicySnapshots().size()
-              << " piece_leg=" << pm->lastPieceLeg().size()
-              << " tags=" << pm->lastCommittedRouteEdgeLeg().size()
-              << " route=" << pm->lastCommittedRoute().size() << "\n";
-    expect(!ok, "a front end that cannot honour the clearance fails the plan");
-    expect(pm->legPolicySnapshots().empty(),
-           "and the EPOCH is void — not a prefix of the legs that ran before "
-           "the failing one, and not the previous plan's two either");
-    expect(pm->lastPieceLeg().empty() &&
-               pm->lastCommittedRouteEdgeLeg().empty() &&
-               pm->lastCommittedRoute().empty() &&
-               pm->lastCommittedRouteEpoch() == 0,
-           "...and no provenance or geometry survives from the plan before it");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_legseam) {
-    using ZD = path_manager::PathManager::ZoneDisposition;
-    // [LEG-POLICY] The REFUSING half of the handover rule, on a map that
-    // production could actually have produced.
-    //
-    // Why it needs a synthesised flight at all: a seam is a mission waypoint,
-    // i.e. the outgoing leg's goal AND the incoming leg's start, and the front
-    // end grants a containment exemption on either (dyn_a_star.h
-    // prepareBarrier, `if (s_in || g_in)`). So any zone covering a REAL seam
-    // exempts both adjoining legs and the two sides can never disagree there.
-    // Planning cannot produce the case; the evaluator still has to get it
-    // right.
-    //
-    // The first version of this handed the audit {1, 0} — leg 1 before leg 0 —
-    // to force the merge to reach backwards. That map is not one any route can
-    // produce, and building the only test of the refusal on an input the
-    // contract should reject was the wrong way round. The zone goes on the
-    // MISSION GOAL instead: leg 0 has neither endpoint inside so it stays
-    // HARD_AVOID, leg 1 ends there so it is SOFT_ENDPOINT, and the natural
-    // ascending map {0, 1} then puts the SOFT side on the piece the seam sits
-    // on — the merge still has to reach back to the previous leg for the
-    // HARD_AVOID, and deleting it still reads soft.
-    path_manager::RiskZone z;
-    z.center = goal[0];
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-    const Eigen::Vector3d mid(180.0, 80.0, 3.0);
-    expect(pm->planGlobalTraj(
-               mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos,
-                      start_vel, start_acc),
-               {mid, goal[0]}),
-           "the two-leg mission plans, capturing both legs");
-    const auto &legs = pm->legPolicySnapshots();
-    expect(legs.size() == 2 && !legs[0].policy.zones.empty() &&
-               !legs[1].policy.zones.empty(),
-           "both legs captured a policy for the zone");
-    if (legs.size() != 2 || legs[0].policy.zones.empty() ||
-        legs[1].policy.zones.empty()) {
-      std::cout << "FAIL: " << failures << " failed check(s)\n";
-      return 1;
-    }
-    std::cout << "[LEG-SEAM] dispositions leg0="
-              << (int)legs[0].policy.zones[0].disposition << " leg1="
-              << (int)legs[1].policy.zones[0].disposition << "\n";
-    expect(legs[0].policy.zones[0].disposition == ZD::HARD_AVOID &&
-               legs[1].policy.zones[0].disposition == ZD::SOFT_ENDPOINT,
-           "leg 0 must avoid the zone; leg 1 is told to arrive in it");
-
-    // Straight and level THROUGH the zone centre with the piece seam on it.
-    // 25 u per 16 s piece is 1.5625 u/s = 156 m/s — inside the cruise band, so
-    // no_cruise cannot stand in for the cause under test.
-    const Eigen::Vector3d a(z.center.x() - 25.0, z.center.y(), z.center.z());
-    const Eigen::Vector3d b(z.center.x() + 25.0, z.center.y(), z.center.z());
-    const auto seg = [&](const Eigen::Vector3d &p0, const Eigen::Vector3d &p1) {
-      Eigen::Matrix<double, 3, 6> c = Eigen::Matrix<double, 3, 6>::Zero();
-      c.col(5) = p0;
-      c.col(4) = (p1 - p0) / 16.0;
-      return c;
-    };
-    const poly_traj::Trajectory seam(
-        std::vector<double>{16.0, 16.0},
-        std::vector<poly_traj::CoefficientMat>{seg(a, z.center),
-                                               seg(z.center, b)});
-    const std::vector<size_t> map = {0, 1};   // flight order, contiguous
-    const uint64_t ep = pm->lastCommittedRouteEpoch();
-    const auto fv = chain.evaluateFlightForTest(
-        seam, {{seam.getTotalDuration(),
-                path_manager::SegmentChainPlanner::PhaseKind::CRUISE,
-                "synthetic"}},
-        &map, ep);
-    std::cout << "[LEG-SEAM] hard=" << fv.zone_hard_n
-              << " junctions=" << fv.zone_junction_n
-              << " junction_hard=" << fv.zone_junction_hard_n
-              << " measurable=" << (fv.policy_measurable ? 1 : 0)
-              << " no_cruise=" << (fv.no_cruise ? 1 : 0) << "\n";
-    expect(fv.evaluated, "the synthetic flight was evaluated");
-    expect(fv.policy_measurable, "...with per-piece attribution engaged");
-    expect(!fv.no_cruise && !fv.underground,
-           "...and no other unflyable cause standing");
-    expect(fv.zone_junction_n == 1, "the one handover was examined");
-    expect(fv.zone_junction_hard_n == 1,
-           "and it is inside the authored volume under the STRICTER of the "
-           "two policies — the piece it sits on says SOFT_ENDPOINT, so the "
-           "merge has to reach BACK to the previous leg to find HARD_AVOID");
-    expect(fv.unflyable(), "which refuses the flight");
-    const path_manager::PlanResult pr = chain.verdictResultForTest(fv);
-    expect(!pr.hasTrajectory(),
-           "the refusal reaches the caller, not just the counter");
-    expect(pr.detail.find("leg handover") != std::string::npos,
-           "...and it SAYS which hazard, instead of an empty parenthesis");
-
-    // The provenance CONTRACT, on the same fixture. Every one of these is a
-    // map that a size-and-range check waves through and that no route can
-    // produce; each must switch attribution off rather than be interpreted.
-    const auto rejects = [&](const std::vector<size_t> &m, uint64_t e,
-                             const char *what) {
-      const auto r = chain.evaluateFlightForTest(
-          seam, {{seam.getTotalDuration(),
-                  path_manager::SegmentChainPlanner::PhaseKind::CRUISE,
-                  "synthetic"}},
-          &m, e);
-      expect(!r.policy_measurable, what);
-    };
-    rejects({1, 0}, ep, "a map that runs BACKWARDS is refused, not read");
-    rejects({0, 2}, ep, "a map that SKIPS a leg is refused");
-    rejects({0, 1}, ep + 1,
-            "a map stamped with another epoch is refused — its indices name "
-            "legs from a different search");
-    rejects({0, 1}, 0, "an unstamped map is refused");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
   if (with_transwp) {
     // [LEG-POLICY] The scope contract for transition + multi-waypoint.
     //
@@ -2731,47 +1536,6 @@ int main(int argc, char **argv)
     expect(pm->legPolicySnapshots().size() == 2,
            "...over a genuinely multi-leg committed route");
 
-    // WITH A ZONE: refused, and refused for the RIGHT reason. The
-    // coordinator screens its entry against one plan-wide policy and a
-    // multi-leg front end has none; the stitched product has no
-    // piece-to-leg map either, so nothing downstream could attribute a
-    // contact. That is a scope statement, and it used to be reported as
-    // TRANSITION_GENERATION_FAILED — a stage that had not run.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(600.0, 600.0, 3.0);   // far off the route
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-    const path_manager::PlanResult r1 = fly();
-    std::cout << "[TRANS-WP] with zone: outcome=" << (int)r1.outcome
-              << " reason=" << (int)r1.reason << " detail=" << r1.detail
-              << "\n";
-    expect(!r1.hasTrajectory(), "add a zone and the same mission is refused");
-    expect(r1.reason ==
-               path_manager::PlanReason::TRANSITION_MULTI_LEG_UNSUPPORTED,
-           "...as an explicit SCOPE refusal, not as a generation failure");
-    expect(r1.detail.find("not supported") != std::string::npos,
-           "...and the detail says so in words a caller can act on");
-
-    // ...and it is decided BEFORE anything is attempted. Not "the reason
-    // looked right on one input" — the front-end epoch is incremented on
-    // entry to planFrontEnd, once per run, so an unchanged epoch across the
-    // call is direct evidence that no search was started at all. While the
-    // check sat after commitRoute a route was committed first, and any
-    // front-end failure then displaced the scope answer with a
-    // geometry-shaped one.
-    const uint64_t ep_before = pm->zonePolicyEpoch();
-    const path_manager::PlanResult r2 = fly();
-    const uint64_t ep_after = pm->zonePolicyEpoch();
-    std::cout << "[TRANS-WP] epoch " << ep_before << " -> " << ep_after
-              << " reason=" << (int)r2.reason << "\n";
-    expect(!r2.hasTrajectory() &&
-               r2.reason ==
-                   path_manager::PlanReason::TRANSITION_MULTI_LEG_UNSUPPORTED,
-           "the refusal repeats");
-    expect(ep_after == ep_before,
-           "...and NO front end ran for it — the policy epoch is untouched, "
-           "which is what 'decided before anything is attempted' means");
     rclcpp::shutdown();
     if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
     std::cout << "FAIL: " << failures << " failed check(s)\n";
@@ -3206,138 +1970,6 @@ int main(int argc, char **argv)
     expect(pm->lastPieceLeg().empty(),
            "...and the refused call leaves NO piece map from the plan before "
            "it");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_legaudit) {
-    // [LEG-POLICY] The payoff, and the case that made the whole thing
-    // necessary. The zone sits on the MISSION START, so leg 0 owns it as a
-    // SOFT_ENDPOINT containment exemption while leg 1 — which neither starts
-    // nor ends there — calls the same zone HARD_AVOID. The flight
-    // NECESSARILY begins inside the authored volume, so the early samples are
-    // a contact no matter what the optimizer does; the only question is which
-    // leg's policy judges them.
-    //
-    // Two failures this pins at once. Reading the LAST leg's policy for the
-    // whole flight refuses a start the mission itself authored. Refusing to
-    // read any policy — what a plan-wide-or-nothing snapshot forces on every
-    // multi-leg mission — refuses it too, just with a different sentence. It
-    // must fly, and it must fly MEASURED: manager/allow_unmeasured_zone_policy
-    // is left at its shipped false, so nothing here is excused rather than
-    // checked.
-    const Eigen::Vector3d mid(180.0, 80.0, 3.0);
-    path_manager::RiskZone z;
-    z.center = start_pos;
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-
-    const path_manager::PlanResult r = chain.plan(
-        mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos,
-               start_vel, start_acc, false),
-        {mid, goal[0]}, {});
-    std::cout << "[LEG-AUDIT] outcome=" << (int)r.outcome
-              << " reason=" << (int)r.reason
-              << " legs=" << pm->legPolicySnapshots().size()
-              << " pieces=" << pm->lastPieceLeg().size()
-              << " detail=" << r.detail << "\n";
-    expect(r.hasTrajectory(),
-           "a multi-leg mission starting inside a zone IT authored flies");
-    expect(r.reason != path_manager::PlanReason::ZONE_POLICY_UNEVALUATED,
-           "...and it was measured, not excused: the policy was evaluated");
-    expect(r.detail.find("allow_unmeasured_zone_policy") == std::string::npos,
-           "...without the unmeasured-policy escape being involved at all");
-
-    // The leg handover is audited EXHAUSTIVELY, off the 0.1 s grid. A seam is
-    // one instant: the sampler lands on it only by coincidence, so the times
-    // have to be enumerated from the piece durations instead of sampled for.
-    // The first version of this did neither — it tried to detect seams inside
-    // the sampler using a locatePieceIdx reading that never occurs (that
-    // function advances only while t > duration, so AT a seam it returns the
-    // previous piece with the remainder equal to that piece's whole duration,
-    // not the next piece at remainder zero). The branch was dead.
-    const auto &fv = chain.lastFlightVerdict();
-    const auto &pl = pm->lastPieceLeg();
-    size_t changes = 0;
-    for (size_t i = 1; i < pl.size(); ++i)
-      if (pl[i] != pl[i - 1]) ++changes;
-    std::cout << "[LEG-AUDIT] leg changes=" << changes
-              << " junctions audited=" << fv.zone_junction_n
-              << " junction_hard=" << fv.zone_junction_hard_n << "\n";
-    expect(changes >= 1, "the flight really does change legs");
-    expect(fv.zone_junction_n == static_cast<int>(changes),
-           "...and EVERY handover was examined, not the ones a 0.1 s grid "
-           "happened to hit");
-    expect(fv.zone_junction_hard_n == 0,
-           "this flight hands over clear of any authored volume");
-
-    const auto &legs = pm->legPolicySnapshots();
-    expect(legs.size() == 2, "both legs were captured");
-    if (legs.size() == 2 && !legs[0].policy.zones.empty() &&
-        !legs[1].policy.zones.empty()) {
-      using ZD = path_manager::PathManager::ZoneDisposition;
-      expect(legs[0].policy.zones[0].disposition == ZD::SOFT_ENDPOINT,
-             "leg 0 starts in the zone -> SOFT_ENDPOINT");
-      expect(legs[1].policy.zones[0].disposition == ZD::HARD_AVOID,
-             "leg 1 does not touch it -> HARD_AVOID, and judging leg 0 by "
-             "THAT is what refuses an authored start");
-    }
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_legchain) {
-    // [LEG-POLICY] Chaining and multi-leg are orthogonal: planImpl chains
-    // SINGLE-GOAL missions only and hands anything with more waypoints to the
-    // single-shot planner (its own comment says so). So a chained mission has
-    // exactly one leg — and the point here is not attribution but that the
-    // provenance survives the segment re-solves at all. Those go through the
-    // INHERITED-ROUTE branch, which runs no search and so mints no tags of
-    // its own; without the slice carrying them, a chained plan would end with
-    // no attribution and the manager's capture cleared under the fail-closed
-    // rule.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(30.0, 30.0, 3.0);   // off the corridor
-    z.reach = 15.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-
-    const path_manager::PlanResult r = chain.plan(
-        mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos,
-               start_vel, start_acc, false),
-        goal, {});
-    expect(r.hasTrajectory(), "the chained single-goal mission flies");
-
-    const auto &legs = pm->legPolicySnapshots();
-    const auto &pl = pm->lastPieceLeg();
-    const auto &slice = pm->lastCommittedRoute();
-    std::cout << "[LEG-CHAIN] legs=" << legs.size() << " piece_leg=" << pl.size()
-              << " slice=" << slice.size()
-              << " epoch=" << pm->lastCommittedRouteEpoch() << "\n";
-    // ONE front-end epoch for the whole chained mission. A segment that fell
-    // back to its own span search would have run the front end again and
-    // pushed this up, which would mean the assertions below were describing
-    // a re-search rather than an inherited slice.
-    expect(pm->lastCommittedRouteEpoch() == 1,
-           "every segment re-solved the SAME committed route — no segment ran "
-           "its own front end");
-    expect(legs.size() == 1,
-           "a single-goal mission has one leg, captured once");
-    expect(!pm->lastCommittedRouteEdgeLeg().empty() &&
-               pm->lastCommittedRouteEdgeLeg().size() + 1 == slice.size(),
-           "the retained slice arrived with its own tags");
-    expect(!pl.empty() && pl.size() + 1 == slice.size(),
-           "...so the segment's pieces are attributed");
-    if (!pl.empty()) {
-      bool all_leg0 = true;
-      for (size_t leg : pl) if (leg != 0) all_leg0 = false;
-      expect(all_leg0, "...to the only leg there is");
-    }
     rclcpp::shutdown();
     if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
     std::cout << "FAIL: " << failures << " failed check(s)\n";
@@ -3931,46 +2563,6 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  if (with_baserefuse) {
-    // The BASELINE exits (mission below the split threshold, and segment
-    // failure restoring the baseline) got a gate this session, and nothing
-    // exercised its refusal direction: every non-route variant asserts a
-    // baseline that SUCCEEDS, and the two variants asserting
-    // STITCHED_FLIGHT_UNSAFE both reach it through stitchedVerdictResult
-    // instead. Deleting the baseline_gate call would have gone unnoticed —
-    // FlightVerdict::clean defaults to true, so the degrade beside it does
-    // not misfire either.
-    //
-    // Mechanism borrowed from zonepass0: zones present with the
-    // lexicographic 3-pass OFF leaves pass = 0, which makes the policy
-    // snapshot INVALID, which makes the whole-flight verdict unmeasurable —
-    // and an unjudgeable policy must refuse exactly like a condemned one.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(180.0, 120.0, 3.0);
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-    const auto snap = pm->zonePolicySnapshot();
-    expect(!snap.valid,
-           "the premise holds: pass 0 with zones leaves the snapshot INVALID");
-
-    // Store something executable first, so the invalidation assertion below
-    // cannot pass against an empty slot.
-    const path_manager::PlanResult r =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(!r.hasTrajectory(),
-           "a baseline whose zone policy cannot be judged is REFUSED");
-    expect(r.reason == path_manager::PlanReason::STITCHED_FLIGHT_UNSAFE,
-           "...as STITCHED_FLIGHT_UNSAFE");
-    expect(pm->executionTrajectory().duration == 0.0 &&
-               pm->executionTrajectory().start_time == 0.0,
-           "...and nothing executable is left behind");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
   if (with_nophasedirect) {
     // unsafedirect with ONE difference: chain/phase/enable is OFF. That
     // variant is the only one asserting the direct gate's refusal
@@ -3989,219 +2581,6 @@ int main(int argc, char **argv)
     expect(pm->executionTrajectory().duration == 0.0 &&
                pm->executionTrajectory().start_time == 0.0,
            "...and the stored trajectory stops being executable");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_wpzone || with_wpzonepass0) {
-    // A multi-waypoint mission with a risk zone ANYWHERE must still plan.
-    // The whole-flight gate first added to this branch refused all of them:
-    // a multi-leg front end runs one zone search PER LEG and
-    // zonePolicySnapshot is plan-wide-or-nothing, so policy_measurable was
-    // false for every such mission and unflyable() fired on it — whatever
-    // the flight did, and however far the zone was from the route.
-    //
-    // Per-leg capture plus per-piece attribution answers that properly, so
-    // `wpzone` now pins the mission FLYING, MEASURED. The refusal it used to
-    // pin has not gone away — it moved to the case where attribution is
-    // genuinely unavailable, which `wpzonepass0` drives by turning the 3-pass
-    // zone policy off so no leg can produce a capture at all.
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(600.0, 600.0, 3.0);   // far off the route
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-
-    // Two legs: an intermediate waypoint plus the goal.
-    std::vector<Eigen::Vector3d> legs;
-    legs.push_back(0.5 * (start_pos + goal[0]));
-    legs.push_back(goal[0]);
-    const auto snap = pm->zonePolicySnapshot();
-    expect(!snap.valid,
-           "the multi-leg snapshot really is invalid — the premise holds");
-
-    const path_manager::PlanResult r =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), legs, {});
-
-    if (with_wpzone) {
-      expect(r.hasTrajectory(),
-             "a multi-leg mission with a zone far off the route flies");
-      expect(r.reason != path_manager::PlanReason::ZONE_POLICY_UNEVALUATED,
-             "...measured per leg, not excused");
-      expect(r.detail.find("allow_unmeasured_zone_policy") == std::string::npos,
-             "...with the opt-in never reached");
-      expect(pm->legPolicySnapshots().size() == 2,
-             "...because both legs were captured and both were usable");
-    } else {
-      // No pass ran, so there is no policy to capture and none to fall back
-      // on. DEGRADED is a result the FSM EXECUTES — "we could not check, but
-      // we said so" is fail-open however loud the log is. The cost of
-      // refusing is real; flying an unchecked flight is a bigger one, and the
-      // choice belongs to an operator rather than to a default.
-      expect(pm->legPolicySnapshots().empty(),
-             "with the 3-pass policy off no leg yields a capture");
-      expect(!r.hasTrajectory(),
-             "by DEFAULT an unmeasurable zone policy REFUSES the mission");
-      expect(r.reason == path_manager::PlanReason::STITCHED_FLIGHT_UNSAFE,
-             "...as STITCHED_FLIGHT_UNSAFE");
-      expect(r.detail.find("allow_unmeasured_zone_policy") != std::string::npos,
-             "...and the refusal names the opt-in that would change it");
-
-      // OPT-IN: flown, DEGRADED, and the gap NAMED in the machine-readable
-      // reason — not only in the detail string. Asserting the detail alone is
-      // what let the reason be silently overwritten with
-      // STITCHED_ENVELOPE_BUDGET, which is about the airframe and was simply
-      // not true here.
-      force("manager/allow_unmeasured_zone_policy", true);
-      const path_manager::PlanResult r2 =
-          chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), legs, {});
-      expect(r2.hasTrajectory(),
-             "with the opt-in set the mission plans");
-      expect(r2.outcome == path_manager::PlanOutcome::DEGRADED,
-             "...as DEGRADED, because something really was not checked");
-      expect(r2.reason == path_manager::PlanReason::ZONE_POLICY_UNEVALUATED,
-             "...and the REASON says so — a program reads this, not the detail");
-      expect(r2.detail.find("zone policy was NOT evaluated") != std::string::npos,
-             "...with the gap spelled out in the detail as well");
-    }
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_standoffpen) {
-    using ZC = path_manager::PathManager::ZoneContactResult;
-    using ZD = path_manager::PathManager::ZoneDisposition;
-    // The COMPLEMENT of hardpen, and the reason the refusal surface moved.
-    // hardpen flies through the authored volume and must be REFUSED.
-    // This flies through the 1.05x routing standoff shell OUTSIDE that
-    // volume and must be DEGRADED, not refused — a flight half a kilometre
-    // clear of anything the mission declared is not an unsafe flight, and
-    // refusing it on that surface flipped identical missions between CLEAN
-    // and FAILED because the optimizer's zone force is identically zero
-    // exactly there (docs/design/zone_gate_surface.md).
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(180.0, 120.0, 3.0);
-    z.reach = 20.0;
-    z.peak = 0.9;
-    pm->setRiskZonesRuntime({z});
-    const path_manager::PlanResult r0 =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    expect(r0.hasTrajectory(), "the avoiding plan itself succeeds");
-    const auto snap = pm->zonePolicySnapshot();
-    expect(snap.valid, "snapshot is VALID (the policy really ran)");
-    expect(!snap.zones.empty() &&
-               snap.zones[0].disposition == ZD::HARD_AVOID,
-           "an unneeded zone stays HARD_AVOID");
-
-    // Tangent at 20.5 u from the centre: reach is 20.0, so q = 1.025 there —
-    // inside the 1.05 shell, OUTSIDE the authored volume. The geometry is
-    // asserted below rather than assumed, because a test that silently
-    // measures zero contacts would pass every assertion about refusal.
-    const double kOffset = 20.5;
-    const Eigen::Vector3d tangent(z.center.x(), z.center.y() + kOffset,
-                                  z.center.z());
-    expect(pm->zoneContact(snap, 0, tangent) == ZC::CONTACT,
-           "the tangent point reads CONTACT (it IS in the standoff shell)");
-    expect(!pm->zoneContactAuthored(snap, 0, tangent),
-           "...but it is NOT inside the volume the mission authored");
-    expect(pm->zoneContactAuthored(snap, 0, z.center),
-           "...while the centre IS — the two tests are not the same test");
-
-    // 120 u in 80 s = 1.5 u/s = 150 m/s, inside the cruise band, same as
-    // hardpen: no_cruise must not be what decides this.
-    const Eigen::Vector3d a(z.center.x() - 60.0, z.center.y() + kOffset,
-                            z.center.z());
-    const Eigen::Vector3d b(z.center.x() + 60.0, z.center.y() + kOffset,
-                            z.center.z());
-    const auto seg = [&](double f0, double f1) {
-      Eigen::Matrix<double, 3, 6> c = Eigen::Matrix<double, 3, 6>::Zero();
-      const Eigen::Vector3d p0 = a + f0 * (b - a);
-      const Eigen::Vector3d p1 = a + f1 * (b - a);
-      c.col(5) = p0;
-      c.col(4) = (p1 - p0) / 40.0;
-      return c;
-    };
-    const poly_traj::Trajectory grazing(
-        std::vector<double>{40.0, 40.0},
-        std::vector<poly_traj::CoefficientMat>{seg(0.0, 0.5), seg(0.5, 1.0)});
-    const auto fv = chain.evaluateFlightForTest(
-        grazing, {{grazing.getTotalDuration(),
-                   path_manager::SegmentChainPlanner::PhaseKind::CRUISE,
-                   "synthetic"}});
-    expect(fv.evaluated, "the grazing flight was evaluated");
-    expect(!fv.underground, "it does not clip terrain");
-    expect(!fv.no_cruise, "it reaches cruise speed");
-    expect(fv.policy_measurable, "on a snapshot that IS measurable");
-    expect(fv.zone_standoff_n > 0,
-           "the standoff shell is entered and COUNTED");
-    expect(fv.zone_hard_n == 0,
-           "...and the authored volume is not entered");
-    expect(!fv.unflyable(),
-           "a standoff graze does NOT make the flight unflyable");
-
-    // And the caller must receive it as a flyable, labelled degradation
-    // with its trajectory intact.
-    path_manager::PlanningComputation fixture;
-    fixture.status = path_manager::PlanResult::success();
-    fixture.recordProduct({grazing, grazing, 100.0, 100.0});
-    expect(pm->applyPlanningComputation(
-               pm->sealPlanningComputation(std::move(fixture))).applied,
-           "fixture trajectory is adopted through the execution boundary");
-    const auto pr = chain.verdictResultForTest(fv);
-    expect(pr.hasTrajectory(), "the standoff graze keeps its trajectory");
-    expect(pr.outcome == path_manager::PlanOutcome::DEGRADED,
-           "...as DEGRADED, not SUCCESS — the operator is told");
-    expect(pr.reason == path_manager::PlanReason::STITCHED_ZONE_STANDOFF,
-           "...with the standoff reason, not an envelope budget");
-    expect(pm->executionTrajectory().duration > 0.0 &&
-               pm->executionTrajectory().start_time > 0.0,
-           "...and the stored trajectory stays executable");
-    rclcpp::shutdown();
-    if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
-    std::cout << "FAIL: " << failures << " failed check(s)\n";
-    return 1;
-  }
-
-  if (with_zonepass0) {
-    using ZC = path_manager::PathManager::ZoneContactResult;
-    // Zones present but the lexicographic 3-pass DISABLED: pass stays 0
-    // and the soft-override buffer is untrustworthy — the snapshot must be
-    // INVALID, fail-closed (review find: the default mapping would have
-    // read HARD_AVOID plus possibly a previous search's soft set).
-    path_manager::RiskZone z;
-    z.center = Eigen::Vector3d(130.0, 180.0, 2.0);
-    z.reach = 8.0;
-    z.peak = 0.8;
-    pm->setRiskZonesRuntime({z});
-    const path_manager::PlanResult r =
-        chain.plan(mkHead(path_manager::StartStateSource::STATED_SPEED, start_pos, start_vel, start_acc, false), goal, {});
-    // Contract change: an unjudgeable zone policy is now fail-closed. Before,
-    // the flight was returned and only the log said CHECK — a verdict nobody
-    // downstream consumed, so the trajectory was stored and publishable.
-    expect(!r.hasTrajectory(),
-           "zones + unjudgeable policy -> no trajectory (fail-closed)");
-    expect(r.reason == path_manager::PlanReason::STITCHED_FLIGHT_UNSAFE,
-           "reason is STITCHED_FLIGHT_UNSAFE, not an envelope budget");
-    std::cout << "zonepass0: zone-avoid pass " << pm->zoneAvoidPassNow()
-              << "\n";
-    expect(pm->zoneAvoidPassNow() == 0, "3-pass did not run (policy off)");
-    const auto snap = pm->zonePolicySnapshot();
-    expect(!snap.valid, "zones + pass 0 -> INVALID snapshot");
-    expect(pm->zoneContact(snap, 0, z.center) == ZC::INVALID,
-           "contact on the pass-0 snapshot is INVALID, never CLEAR/CONTACT");
-    // Structured, not log text: the earlier form was
-    //   has("UNEVALUATED") || !has("verdict: CLEAN")
-    // which passes when NO log is found at all — the opposite of what it
-    // claims to check.
-    const auto &fv0 = chain.lastFlightVerdict();
-    expect(fv0.evaluated, "the flight was actually evaluated");
-    expect(!fv0.policy_measurable,
-           "zone policy reads UNMEASURABLE on a pass-0 snapshot");
-    expect(fv0.unflyable(), "an unmeasurable zone policy is unflyable");
     rclcpp::shutdown();
     if (failures == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }
     std::cout << "FAIL: " << failures << " failed check(s)\n";
@@ -4627,59 +3006,10 @@ int main(int argc, char **argv)
     expect(node->get_parameters(profile_keys) == profile_pristine,
            "shared optimizer parameters retain their pristine typed values");
   };
-  struct RiskProbe {
-    Eigen::Vector3d position;
-    double manager, front_end, back_end;
-    bool back_end_active;
-  };
-  std::vector<RiskProbe> risk_probes;
-  if (with_profilebaseline || with_profilefallback) {
-    bool positive = false, terrain_valid = true, canonical_match = true;
-    for (int i = 1; i <= 20; ++i) {
-      const double x = 60.0 + i;
-      double elevation = 0.0;
-      terrain_valid &= pm->terrainElevation(x, 40.0, &elevation);
-      for (const double height : {0.05, 0.4, 0.8, 1.5}) {
-        RiskProbe probe;
-        probe.position = Eigen::Vector3d(x, 40.0, elevation + height);
-        probe.manager = pm->getEffectiveRisk(0, probe.position);
-        probe.front_end = pm->getFrontEndRisk(probe.position);
-        canonical_match &= std::abs(probe.manager - probe.front_end) < 1e-12;
-        Eigen::Vector3d gp, gv;
-        probe.back_end = 0.0;
-        probe.back_end_active = pm->getBackEndRiskCost(
-            probe.position, start_vel, gp, gv, probe.back_end);
-        positive |= probe.manager > 0.0 && probe.back_end > 0.0;
-        risk_probes.push_back(probe);
-      }
-    }
-    expect(terrain_valid && canonical_match,
-           "profile risk probes lie on terrain and agree across canonical layers");
-    expect(positive, "profile risk probes reach the real nonzero risk cost");
-  }
-  const auto check_profile_risk = [&]() {
-    if (risk_probes.empty()) return;
-    double manager_error = 0.0, front_error = 0.0, back_error = 0.0;
-    bool same_active = true;
-    for (const auto &probe : risk_probes) {
-      manager_error = std::max(manager_error,
-          std::abs(pm->getEffectiveRisk(0, probe.position) - probe.manager));
-      front_error = std::max(front_error,
-          std::abs(pm->getFrontEndRisk(probe.position) - probe.front_end));
-      Eigen::Vector3d gp, gv;
-      double cost = 0.0;
-      same_active &= pm->getBackEndRiskCost(
-          probe.position, start_vel, gp, gv, cost) == probe.back_end_active;
-      back_error = std::max(back_error, std::abs(cost - probe.back_end));
-    }
-    expect(manager_error < 1e-12 && front_error < 1e-12 &&
-               back_error < 1e-12 && same_active,
-           "between requests manager/front-end/back-end risk retains mission settings");
-  };
   const path_manager::PlanResult pres =
       chain.plan(mkHead(path_manager::StartStateSource::TRAJECTORY_DERIVED, start_pos, start_vel, start_acc, false), goal, mtail);
   check_profile_parameters();
-  check_profile_risk();
+
   if (vel_commanded)
     expect(pres.reason != path_manager::PlanReason::INITIAL_MODE_UNSUPPORTED,
            "within-envelope commanded start not misclassified as "
@@ -4995,7 +3325,7 @@ int main(int argc, char **argv)
                base2.getPieceNum() == base1_pieces,
            "second baseline identical — mission-wide settings remain unchanged");
     check_profile_parameters();
-    check_profile_risk();
+
   }
   if (with_profilefallback) {
     force("chain/seg2/params", std::vector<std::string>{});
@@ -5009,7 +3339,7 @@ int main(int argc, char **argv)
              "next request returns to mission cruise speed without leaked cap");
     }
     check_profile_parameters();
-    check_profile_risk();
+
   }
 
   rclcpp::shutdown();

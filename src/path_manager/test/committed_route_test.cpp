@@ -1,5 +1,6 @@
 // Exercise the public route-only boundary with real front-end planning.
 // No executor, FSM, private hooks, or external mission/map fixtures are needed.
+#include "empty_risk_fixture.hpp"
 #include "path_manager/path_manager.h"
 #include "path_manager/committed_route.h"
 
@@ -140,7 +141,6 @@ rclcpp::Node::SharedPtr makeNode(const char *config, const std::string &name)
   rclcpp::NodeOptions options;
   options.arguments({"--ros-args", "--params-file", config});
   options.parameter_overrides({
-      rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
       rclcpp::Parameter("manager/front_end", std::string("fm2")),
       rclcpp::Parameter("manager/length_per_piece", 3.0),
       rclcpp::Parameter("manager/corner_fillet_radius", 0.0),
@@ -191,7 +191,7 @@ void routeOnly(const char *config)
     manager.initOptimizer();
     manager.deliverTrajToOptimizer();
     manager.setTerrainData(flatTerrain());
-    check(manager.setRiskZonesRuntime({}), "fixture clears configured risk zones");
+    installEmptyRiskFixture(manager);
     // There are no pending obstacles or later environment updates. The
     // route API retains existing SDF-flush/ABORT behavior when those exist.
     seedExecution(manager);
@@ -311,7 +311,7 @@ void missingBackend(const char *config)
   auto node = makeNode(config, "committed_route_no_backend");
   PathManager manager(node);
   manager.setTerrainData(flatTerrain());
-  check(manager.setRiskZonesRuntime({}), "backend-free fixture clears configured zones");
+  installEmptyRiskFixture(manager);
   seedExecution(manager);
   const ego_planner::TrajContainer execution = executionSnapshot(manager);
   const auto route = manager.planCommittedRoute(head(), mission());

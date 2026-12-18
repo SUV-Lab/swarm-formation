@@ -92,7 +92,6 @@ int main(int argc, char **argv) {
   const bool demo = argc > 1 && std::string(argv[1]) == "--demo";
   rclcpp::init(argc, argv);
   rclcpp::NodeOptions options;
-  options.append_parameter_override("manager/risk_model_mode", std::string("default"));
   options.append_parameter_override("manager/risk_mask_viz_mode", std::string("heatmap"));
   options.append_parameter_override("manager/risk_probability_heatmap_max_dim", demo ? 96 : 24);
   options.append_parameter_override("optimization/dynamics_unit_xy_m", 100.0);

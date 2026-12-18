@@ -1,7 +1,6 @@
 #include "path_manager/replan_fsm.h"
 #include "path_manager/trajectory_message.h"
 #include "path_manager/ros_planning_backend.h"
-#include "path_planner/risk_shape.h"
 #include <cmath>
 #include <sys/resource.h>
 #include <numeric>
@@ -250,18 +249,7 @@ ReplanFSM::ReplanFSM(rclcpp::Node::SharedPtr node)
     waypoint_marker_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
         "/viz/waypoints", 10);
 
-    // Every callback that MUTATES the manager's shared environment owner
-    // (terrain, risk zones/masks, the SDF dynamic layer) must sit on
-    // subscription_callback_group_, the same MutuallyExclusive group that
-    // runs trajectoryCommandCallback (and through it the whole planning
-    // pipeline, which READS that state). A subscription created without a
-    // group lands on the node DEFAULT group, which the MultiThreadedExecutor
-    // runs in parallel with subscription_callback_group_: at startup the
-    // latched /terrain/grid_map and the panel's /mission/risk_zones both fired
-    // rebuildTerrainRiskMasks() concurrently, and the two unsynchronized
-    // std::vector reallocations (risk_zones_, terrain_risk_masks_) segfaulted
-    // the node before WAIT_TARGET. None of these are hot paths, so
-    // serializing them costs nothing.
+    // Serialize environment updates with planning on the same callback group.
     rclcpp::SubscriptionOptions state_mutator_options;
     state_mutator_options.callback_group = subscription_callback_group_;
 
@@ -279,39 +267,12 @@ ReplanFSM::ReplanFSM(rclcpp::Node::SharedPtr node)
 
     // No separate clear topic: an empty DynamicObstacleArray with replace=true
     // is the clear verb (the /dynamic_obstacles/clear Empty topic was retired).
-    // reliable+transient_local, same as the zone sub below: the panel latches
-    // the scenario, and a volatile reader never collects a latch — a planner
-    // started after Load would silently plan with zero obstacles (the exact
-    // bug class fixed for zones in P0).
     load_obstacles_sub_ =
         node_->create_subscription<mmp_mission_msgs::msg::DynamicObstacleArray>(
             "/mission/obstacles", rclcpp::QoS(1).reliable().transient_local(),
             std::bind(&ReplanFSM::loadObstaclesCallback, this,
                       std::placeholders::_1),
             state_mutator_options);
-    // Runtime risk-zone reset. Subscribe on the same MutuallyExclusive
-    // subscription_callback_group_ used by trajectoryCommandCallback so
-    // that publish-order from the mission panel is preserved: the panel
-    // publishes RiskZoneArray first, then TrajectoryCommand; the panel's
-    // QoS is reliable, ROS preserves FIFO per publisher, and the shared
-    // MutuallyExclusive group serializes the two callbacks. No race.
-    {
-        rclcpp::SubscriptionOptions risk_zone_options;
-        risk_zone_options.callback_group = subscription_callback_group_;
-        // transient_local: the ObstacleScenario panel LATCHES the zone set for
-        // exactly this case (its comment says "a planner restarted after the
-        // scenario was loaded still receives the last published zone set") —
-        // but a volatile reader never requests the latched sample, so a
-        // planner started after Load silently planned with ZERO zones. A TL
-        // reader is what actually collects the latch.
-        load_risk_zones_sub_ =
-            node_->create_subscription<mmp_mission_msgs::msg::RiskZoneArray>(
-                "/mission/risk_zones", rclcpp::QoS(1).reliable().transient_local(),
-                std::bind(&ReplanFSM::loadRiskZonesCallback, this,
-                          std::placeholders::_1),
-                risk_zone_options);
-    }
-
     // The FSM timer shares the SUBSCRIPTION group ON PURPOSE (it used to have
     // its own group "to prevent timer stalls"): with separate MutuallyExclusive
     // groups the MultiThreadedExecutor runs the 10 ms tick CONCURRENTLY with
@@ -1390,112 +1351,6 @@ void ReplanFSM::loadObstaclesCallback(
                 "at (%.2f, %.2f, %.2f) — trajectory invalidated",
                 t_cur, hit.x(), hit.y(), hit.z());
         }
-    }
-}
-
-// Applies a risk-zone batch. msg->replace mirrors DynamicObstacleArray:
-// true overwrites the active set, false appends to it. The FSM owns the
-// accumulated set (active_risk_zones_) because setRiskZonesRuntime is
-// replace-only — before this, Append silently dropped previously loaded zones.
-// An EMPTY array with replace=true is therefore the "clear all zones" verb.
-void ReplanFSM::loadRiskZonesCallback(
-    const mmp_mission_msgs::msg::RiskZoneArray::SharedPtr msg)
-{
-    if (!path_manager_) return;
-    if (path_manager_->probabilityRiskMode()) return;
-    // [ENV-CHANGE] Zones are NOT obstacles and must not be re-checked with the
-    // obstacle predicate: the same volume is HARD_AVOID on one leg and a
-    // SOFT_ENDPOINT containment exemption on another, so "is this point
-    // occupied" has no answer without the per-leg policy the flight was
-    // planned under. Re-auditing a flight in progress per piece is the right
-    // fix and is not built.
-    //
-    // Until it is, a zone update while a trajectory is executing is fail
-    // closed: the flight cannot be re-judged against the new set, so it stops
-    // being treated as cleared. "We could not check" must not read as "it is
-    // still fine" — that is the same rule the whole-flight audit follows.
-    // ...but only if the set actually CHANGES. A periodic republish of the
-    // same zones changes nothing about the flight, and withdrawing on it
-    // would ground every mission that had a zone anywhere — the fail-closed
-    // rule is about the world moving, not about a message arriving. Compared
-    // by content fingerprint after the new set is installed, below.
-    const uint64_t zones_before = path_manager_->riskZoneFingerprint();
-    // Convert the wire format to PathManager's internal RiskZone struct.
-    std::vector<path_manager::RiskZone> zones;
-    zones.reserve(msg->zones.size());
-    // [PA-7] This used to DROP an offending zone and keep the rest: a hazard
-    // the mission declared silently left the field and the planner routed
-    // straight through it. ATOMIC REJECTION now — the set is refused whole and
-    // the previously active set stays in force.
-    //
-    // peak > 1 is rejected too. It used to be accepted on the grounds that it
-    // "saturates at the moat cap" -- which is exactly the damage: a saturated
-    // zone is gradient-free over most of its volume, so avoidance shaping is
-    // gone and only the barrier still acts.
-    size_t bad = 0;
-    for (const auto& z : msg->zones) {
-        if (!std::isfinite(z.center.x) ||
-            !std::isfinite(z.center.y) ||
-            !std::isfinite(z.center.z) ||
-            !std::isfinite(z.reach) ||
-            z.reach <= 0.0 ||
-            !mmp::risk::isValidPeak(z.peak)) {
-            ++bad;
-            FSM_LOG_ERROR(
-                "loadRiskZones: zone REJECTED center=(%.3f,%.3f,%.3f) "
-                "reach=%.3f peak=%.3f — peak must be finite and in (0, 1], "
-                "reach must be finite and > 0",
-                z.center.x, z.center.y, z.center.z, z.reach, z.peak);
-            continue;
-        }
-        path_manager::RiskZone tz;
-        tz.center = Eigen::Vector3d(z.center.x, z.center.y, z.center.z);
-        tz.reach = z.reach;
-        tz.peak = z.peak;
-        zones.push_back(tz);
-    }
-    if (bad > 0) {
-        FSM_LOG_ERROR(
-            "loadRiskZones: REJECTING the whole update — %zu of %zu zones "
-            "invalid. Active set unchanged at %zu; adopting the survivors "
-            "would hide %zu declared hazard(s).",
-            bad, msg->zones.size(), active_risk_zones_.size(), bad);
-        return;
-    }
-
-    const size_t previous = active_risk_zones_.size();
-    if (msg->replace) {
-        active_risk_zones_ = zones;
-    } else {
-        active_risk_zones_.insert(active_risk_zones_.end(),
-                                  zones.begin(), zones.end());
-    }
-    path_manager_->setRiskZonesRuntime(active_risk_zones_);
-    FSM_LOG_INFO(
-        "loadRiskZones: %s %zu zones (all valid), active set %zu -> %zu",
-        msg->replace ? "replaced with" : "appended", zones.size(),
-        previous, active_risk_zones_.size());
-
-    // [ENV-CHANGE] Zones are NOT obstacles and must not be re-checked with the
-    // obstacle predicate: the same volume is HARD_AVOID on one leg and a
-    // SOFT_ENDPOINT containment exemption on another, so "is this point
-    // occupied" has no answer without the per-leg policy the flight was
-    // planned under. Re-auditing a flight in progress per piece is the right
-    // fix and is not built.
-    //
-    // Until it is, a zone set that CHANGES while a trajectory executes is
-    // fail closed: the remaining flight cannot be re-judged, so it stops
-    // being claimed as cleared and an ABORT goes out. "We could not check"
-    // must not read as "it is still fine" — the same rule the whole-flight
-    // audit follows. An unchanged republish is a no-op, or every periodic
-    // re-send would ground the mission.
-    if (path_manager_->executionTrajectory().duration > 0.0 &&
-        path_manager_->riskZoneFingerprint() != zones_before) {
-        path_manager_->invalidateStoredTrajectoryForEnvChange();
-        FSM_LOG_WARN(
-            "loadRiskZones: the zone set CHANGED while a trajectory was "
-            "executing — it cannot be re-judged against the new set (per-leg "
-            "policy, not occupancy), so the flight is withdrawn");
     }
 }
 

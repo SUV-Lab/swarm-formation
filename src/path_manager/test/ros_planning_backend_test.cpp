@@ -104,7 +104,6 @@ pm::RosPlanningOptions options(const char *config, const std::string &name)
 {
   pm::RosPlanningOptions result; result.node_name = name;
   result.node_options.arguments({"--ros-args", "--params-file", config});
-  result.node_options.append_parameter_override("manager/risk_model_mode", std::string("legacy"));
   result.node_options.append_parameter_override("chain/enable", false);
   return result;
 }
@@ -147,15 +146,14 @@ void boundNodeAndEnvironment(const char *config)
 {
   auto runtime = options(config, "bound_settings");
   runtime.node_options.append_parameter_override("drone_id", 12);
-  runtime.node_options.append_parameter_override("risk_zones", std::vector<double>{-2.7, 9.125, 3.0, 0.1, 0.8});
   auto node = std::make_shared<rclcpp::Node>(runtime.node_name, runtime.node_options);
   node->declare_parameter("existing_value", 19.0);
   auto backend = pm::makeRosPlanningBackend(node); auto *ros = backend.get();
   pm::MissionPlanner planner({}, {}, std::move(backend));
   auto manager = ros->executionManager();
   check(node->get_parameter("existing_value").as_double() == 19.0 &&
-            node->get_parameter("drone_id").as_int() == 12 && manager->riskZones().size() == 1,
-        "empty bound-node settings/environment preserve declared values, pending overrides and zones");
+            node->get_parameter("drone_id").as_int() == 12 && !manager->riskProbabilitySnapshot(),
+        "empty bound-node settings/environment preserve declared values, pending overrides and an unconfigured risk environment");
   node->set_parameter(rclcpp::Parameter("existing_value", 23.0)); planner.plan({});
   check(node->get_parameter("existing_value").as_double() == 23.0,
         "subsequent plans do not reapply startup settings over live node values");
@@ -189,17 +187,14 @@ void boundNodeAndEnvironment(const char *config)
   planner.clearTerrain(); check(!manager->hasTerrainData(), "explicit value clear removes terrain through existing world-none path");
 
   pm::PlanningEnvironment environment; environment.terrain = grid;
-  environment.risk_zones = std::vector<pm::RiskZone>{{Eigen::Vector3d(grid.center_x, grid.center_y, 3.0), 0.1, 0.8}};
   environment.dynamic_obstacles = std::vector<pm::DynamicObstacle>{
       pm::SphereObstacle{Eigen::Vector3d(grid.center_x, grid.center_y, 1.0), 0.1, "sphere"},
       pm::BoxObstacle{Eigen::Vector3d(grid.center_x, grid.center_y, 1.0), Eigen::Vector3d(0.1, 0.2, 0.3), "box"}};
   auto patch_backend = pm::makeRosPlanningBackend(options(config, "initial_patch")); auto *patch_ros = patch_backend.get();
   pm::MissionPlanner patched({}, environment, std::move(patch_backend));
   check(patch_ros->executionManager()->hasTerrainData() &&
-            patch_ros->executionManager()->riskZones().size() == 1 &&
-            patch_ros->executionManager()->riskZones()[0].center.z() == 7.0 &&
             patch_ros->executionManager()->numDynamicObstacles() == 2,
-        "initial terrain then AGL zones and obstacles initialize successfully in order");
+        "initial terrain and obstacles initialize successfully in order");
   pm::PlanningEnvironment pending_environment;
   pending_environment.dynamic_obstacles = environment.dynamic_obstacles;
   auto pending_backend = pm::makeRosPlanningBackend(options(config, "pending_patch"));
@@ -208,15 +203,14 @@ void boundNodeAndEnvironment(const char *config)
   check(pending_ros->executionManager()->numDynamicObstacles() == 0 &&
             pending.addDynamicSphere(Eigen::Vector3d(grid.center_x, grid.center_y, 1.0), 0.1) == -2,
         "no-map pending obstacles are accepted as -2 rather than failed initialization");
-  patched.clearDynamicObstacles(); patched.setRiskZones({});
-  check(patch_ros->executionManager()->riskZones().empty(), "explicit empty zone update clears active zones");
-  pm::PlanningEnvironment empty_fields; empty_fields.risk_zones = std::vector<pm::RiskZone>{};
-  empty_fields.dynamic_obstacles = std::vector<pm::DynamicObstacle>{};
-  auto explicit_runtime = options(config, "explicit_empty_patch");
-  explicit_runtime.node_options.append_parameter_override("risk_zones", std::vector<double>{-2.7, 9.125, 3.0, 0.1, 0.8});
-  auto explicit_backend = pm::makeRosPlanningBackend(explicit_runtime); auto *explicit_ros = explicit_backend.get();
-  pm::MissionPlanner explicit_empty({}, empty_fields, std::move(explicit_backend));
-  check(explicit_ros->executionManager()->riskZones().empty(), "present-empty initial zones override nonempty YAML/NodeOptions values");
+  patched.clearDynamicObstacles();
+  check(patch_ros->executionManager()->numDynamicObstacles() == 0, "explicit clear removes obstacles");
+  check(!patched.setRiskZones({}), "retired zone API rejects even an empty batch");
+  pm::PlanningEnvironment retired;
+  retired.risk_zones = std::vector<pm::RiskZone>{};
+  check(throws<std::invalid_argument>([&] {
+    pm::MissionPlanner invalid({}, retired, pm::makeRosPlanningBackend(options(config, "retired_zones")));
+  }), "initial legacy zones are explicitly rejected");
 }
 void contextOwnership(const char *config)
 {

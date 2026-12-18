@@ -1,33 +1,8 @@
 #!/usr/bin/env python3
-"""Emit publication commands for a scenarios/legacy/*.yaml input.
-
-Requires manager/risk_model_mode=legacy. Publishes zones and obstacles.
-
-Unit convention is the panel's, verified against
-mmp_rviz_plugins/src/obstacle_scenario_panel.cpp:
-  risk_zones : flat [x, y, z, reach, peak] * n, all in FRAME UNITS
-  obstacles  : center xy in FRAME UNITS; center z and every physical
-               dimension in METRES, converted by 1/100 (kMetresToUnits)
-
-Usage:
-  scenario_pub.py <scenario.yaml> [--zones-only] [--obstacles-only]
-  eval "$(scenario_pub.py .../r7_goal_ring.yaml)"
-"""
+"""Print the obstacle message command for an explicitly obstacle-only request."""
 import sys
-import yaml
 
 M_TO_U = 0.01  # kMetresToUnits, obstacle_scenario_panel.cpp
-
-
-def zones_msg(root):
-    flat = root.get("risk_zones") or []
-    if len(flat) % 5:
-        raise SystemExit(f"risk_zones length {len(flat)} is not a multiple of 5")
-    z = [flat[i:i + 5] for i in range(0, len(flat), 5)]
-    body = ", ".join(
-        "{center: {x: %g, y: %g, z: %g}, reach: %g, peak: %g}" % tuple(e) for e in z
-    )
-    return len(z), "{replace: true, zones: [%s]}" % body
 
 
 def obstacles_msg(root):
@@ -60,22 +35,25 @@ def obstacles_msg(root):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    args = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+    flags = {arg for arg in sys.argv[1:] if arg.startswith("--")}
+    if flags != {"--obstacles-only"}:
+        raise SystemExit("Legacy risk_zones publication has been retired. "
+                         "Only explicit --obstacles-only requests are supported.")
     if len(args) != 1:
-        raise SystemExit(__doc__)
-    root = yaml.safe_load(open(args[0])) or {}
+        raise SystemExit("usage: scenario_pub.py --obstacles-only <scenario.yaml>")
 
-    nz, zm = zones_msg(root)
-    no, om = obstacles_msg(root)
-    print(f"# {args[0]}: {nz} zones, {no} obstacles", file=sys.stderr)
-
-    if "--obstacles-only" not in flags:
-        print("timeout 60 ros2 topic pub -1 /mission/risk_zones "
-              f"mmp_mission_msgs/msg/RiskZoneArray \"{zm}\" >/dev/null 2>&1")
-    if "--zones-only" not in flags:
-        print("timeout 60 ros2 topic pub -1 /mission/obstacles "
-              f"mmp_mission_msgs/msg/DynamicObstacleArray \"{om}\" >/dev/null 2>&1")
+    import yaml
+    with open(args[0]) as stream:
+        root = yaml.safe_load(stream)
+    if not isinstance(root, dict) or "dynamic_obstacles" not in root:
+        raise SystemExit("Missing dynamic_obstacles input")
+    if "risk_zones" in root:
+        raise SystemExit("Legacy risk_zones input has been retired.")
+    count, message = obstacles_msg(root)
+    print(f"# {args[0]}: {count} obstacles", file=sys.stderr)
+    print("timeout 60 ros2 topic pub -1 /mission/obstacles "
+          f'mmp_mission_msgs/msg/DynamicObstacleArray "{message}" >/dev/null 2>&1')
 
 
 if __name__ == "__main__":

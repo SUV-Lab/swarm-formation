@@ -1,5 +1,6 @@
 // The public whole-mission API, without an FSM or direct access to planning
 // internals. Synthetic inputs keep this independent of maps and ROS peers.
+#include "empty_risk_fixture.hpp"
 #include "path_manager/mission_planner.h"
 #include "path_manager/ros_planning_backend.h"
 #include "path_manager/ros_terrain_grid.h"
@@ -97,7 +98,6 @@ void exercise(const char *config_path, bool chained)
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "--params-file", config_path});
     options.parameter_overrides({
-        rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
         rclcpp::Parameter("drone_id", 7),
         rclcpp::Parameter("chain/enable", chained),
         rclcpp::Parameter("chain/segments", 3),
@@ -110,9 +110,10 @@ void exercise(const char *config_path, bool chained)
     runtime.node_options = options;
     path_manager::PlanningEnvironment environment;
     environment.terrain = std::move(*path_manager::decodeTerrainGrid(flatTerrain()).terrain);
-    path_manager::MissionPlanner planner({}, std::move(environment),
-        path_manager::makeRosPlanningBackend(std::move(runtime)));
-    check(planner.setRiskZones({}), mode + " accepts an empty risk-zone set");
+    auto backend = path_manager::makeRosPlanningBackend(std::move(runtime));
+    auto *adapter = backend.get();
+    path_manager::MissionPlanner planner({}, std::move(environment), std::move(backend));
+    installEmptyRiskFixture(*adapter->executionManager());
 
     auto request = mission();
     retained = planner.plan(request);

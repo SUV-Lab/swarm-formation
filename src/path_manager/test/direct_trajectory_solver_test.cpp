@@ -1,5 +1,6 @@
 // Real optimizer regression for the extracted direct-solve boundary. Compare
 // with the prior low-level invocation, including failure-side diagnostics.
+#include "empty_risk_fixture.hpp"
 #include "path_manager/direct_trajectory_solver.h"
 #include "path_manager/path_manager.h"
 
@@ -213,12 +214,12 @@ int main(int argc, char **argv)
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "--params-file", argv[1]});
     options.parameter_overrides({
-        rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
         rclcpp::Parameter("optimization/risk_parallel_threads", 1)});
     auto node = rclcpp::Node::make_shared("direct_trajectory_solver_test", options);
     node->declare_parameter("drone_id", 0);
     node->declare_parameter("enable_debug_logs", true);
     path_manager::PathManager manager(node);
+    installEmptyRiskFixture(manager);
     auto optimizer = manager.makeConfiguredOptimizer();
     auto legacy_optimizer = manager.makeConfiguredOptimizer();
     const auto shared_config = manager.sliceSolveConfig();

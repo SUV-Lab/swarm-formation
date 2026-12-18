@@ -459,16 +459,8 @@ namespace path_manager
     void invalidateStoredTrajectoryForEnvChange();
     size_t numDynamicObstacles() const { return environment_->distanceField().numActiveObstacles(); }
 
-    // Runtime risk-zone reset. Accepted input replaces the internal zone list,
-    // refreshes visualization and rebinds the searcher and primary optimizer.
-    // It does not revalidate or revoke adopted execution; the ROS callback
-    // owns that policy. Serialize with plans, workers and other environment
-    // updates (the existing ReplanFSM callback group provides this ordering).
-    // [PA-7] Returns false and changes NOTHING when any zone is malformed.
-    // Validating here as well as at the message boundary means no caller can
-    // install a zone whose peak violates the (0, 1] the struct declares.
+    // Compatibility API for retired risk_zones input. Always rejects the update.
     bool setRiskZonesRuntime(const std::vector<RiskZone>& zones);
-    bool probabilityRiskMode() const;
     // True means a valid request was accepted immediately OR queued awaiting
     // its DEM. RiskEnvironment.request_status distinguishes both outcomes;
     // probabilityRiskReady() remains the separate planning readiness gate.
@@ -699,8 +691,6 @@ namespace path_manager
     void bindRiskZonesToOptimizer();
     void bindRiskZonesToOptimizer(ego_planner::PolyTrajOptimizer &optimizer,
                                   double clearance);
-    double riskZoneValue(size_t zone_index, const Eigen::Vector3d &pos,
-                         double clearance) const;
     double riskZoneValue(size_t zone_index,
                          const Eigen::Vector3d &pos) const;
     double risk_mask_viz_step_{0.0};     // <=0: auto per zone/DEM
@@ -894,7 +884,7 @@ namespace path_manager
     // leg 0 with takeoff_start may begin inside terrain clearance.
     bool configureFrontEnd(RouteSearchProblem &problem, const DirectSolveContext &context);
     void publishFrontEndRoute(const std::vector<Eigen::Vector3d> &route,
-                              double search_ms, double clearance);
+                              double search_ms);
     std::optional<RouteProfileResult> planFrontEnd(
         const Eigen::Vector3d &start_pos,
         const std::vector<Eigen::Vector3d> &waypoints, bool takeoff_start,

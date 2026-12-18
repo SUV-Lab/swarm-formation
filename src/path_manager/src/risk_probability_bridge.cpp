@@ -183,7 +183,7 @@ risk_model::SourceResult querySource(const risk_model::EnvironmentSnapshot& snap
 
 class RiskProbabilityBridge {
  public:
-  bool enabled=false, valid=false, configured=false;
+  bool valid=false, configured=false;
   int drone_id=0;
   std::string session;
   risk_model::EnvironmentStore store;
@@ -268,12 +268,8 @@ class RiskProbabilityBridge {
   }
 };
 
-bool PathManager::probabilityRiskMode() const {
-  return probability_bridge_ && probability_bridge_->enabled;
-}
-
 bool PathManager::probabilityRiskReady() const {
-  return !probabilityRiskMode() || probability_bridge_->valid;
+  return probability_bridge_ && probability_bridge_->valid;
 }
 
 std::string PathManager::riskSessionId() const {
@@ -281,7 +277,7 @@ std::string PathManager::riskSessionId() const {
 }
 
 std::shared_ptr<const risk_model::EnvironmentSnapshot> PathManager::riskProbabilitySnapshot() const {
-  return probabilityRiskMode() && probability_bridge_->valid
+  return probabilityRiskReady()
       ? probability_bridge_->store.snapshot() : nullptr;
 }
 
@@ -294,22 +290,8 @@ void PathManager::initRiskProbabilityBridge() {
   session << node_->get_name() << '-' << std::hex << entropy() << entropy()
           << std::chrono::steady_clock::now().time_since_epoch().count();
   bridge.session=session.str();
-  if (!node_->has_parameter("manager/risk_model_mode"))
-    node_->declare_parameter("manager/risk_model_mode", std::string("default"));
-  const auto mode=node_->get_parameter("manager/risk_model_mode").as_string();
-  require(mode=="legacy" || mode=="default", "unknown manager/risk_model_mode");
-  bridge.enabled=mode=="default";
   const auto qos=rclcpp::QoS(1).reliable().transient_local();
   bridge.environment_pub=node_->create_publisher<EnvironmentMessage>("/planning/risk_environment",qos);
-  if (!bridge.enabled) {
-    EnvironmentMessage legacy;
-    legacy.session_id=bridge.session;
-    legacy.model_version="legacy";
-    legacy.valid=false;
-    legacy.reason="legacy risk mode";
-    bridge.environment_pub->publish(legacy);
-    return;
-  }
   for (const auto& item : std::vector<std::pair<std::string,double>>{
       {"optimization/dynamics_unit_xy_m",100.0}, {"optimization/dynamics_unit_z_m",100.0},
       {"manager/risk_evaluation_max_dt_s",0.1}, {"manager/risk_evaluation_abs_tol",1e-6},
@@ -324,16 +306,12 @@ void PathManager::initRiskProbabilityBridge() {
   require(samples>0, "risk evaluation maximum samples must be positive");
   bridge.maximum_samples=static_cast<std::size_t>(samples);
   bridge.evaluation_pub=node_->create_publisher<EvaluationMessage>("/planning/trajectory_risk_evaluation",qos);
-  // Explicit mode selection prevents existing legacy parameters from being
-  // silently interpreted as probability sources.
-  environment_->setResolvedRiskZones({});
   setProbabilityCallbackGroup(nullptr);
   bridge.publishEnvironment(environment_->verticalRatio(),"probability environment not received");
   bridge.invalidateEvaluation("probability environment not received");
 }
 
 void PathManager::setProbabilityCallbackGroup(rclcpp::CallbackGroup::SharedPtr group) {
-  if (!probabilityRiskMode()) return;
   auto& bridge=*probability_bridge_;
   bridge.model_sub.reset();
   bridge.trajectory_sub.reset();
@@ -360,7 +338,6 @@ bool PathManager::setRiskModelsRuntime(const ModelMessage& message,std::string* 
 bool PathManager::setScenarioEnvironmentRuntime(
     const mmp_mission_msgs::msg::ScenarioEnvironment& scenario,std::string* reason) {
   try {
-    require(probabilityRiskMode(),"unified scenarios require manager/risk_model_mode=default");
     require(scenario.risk_models.replace && !scenario.risk_models.cancel_pending &&
             scenario.obstacles.replace,"a scenario must replace its complete environment");
     require(environment_->terrain().valid && environment_->distanceField().hasData(),
@@ -398,10 +375,6 @@ bool PathManager::setScenarioEnvironmentRuntime(
 
 bool PathManager::setRiskModelsRuntimeImpl(const ModelMessage& message,std::string* reason,
     bool require_ready,const std::function<void()>& before_commit) {
-  if (!probabilityRiskMode()) {
-    if (reason) *reason="probability input requires manager/risk_model_mode=default";
-    return false;
-  }
   auto& bridge=*probability_bridge_;
   std::optional<ModelMessage> proposed;
   std::string submitted_id=message.request_id;
@@ -539,7 +512,6 @@ bool PathManager::setRiskModelsRuntimeImpl(const ModelMessage& message,std::stri
 }
 
 void PathManager::refreshRiskProbabilityForTerrain() {
-  if (!probabilityRiskMode()) return;
   auto& bridge=*probability_bridge_;
   if (bridge.pending) {
     const auto pending=*bridge.pending;
@@ -574,7 +546,6 @@ void PathManager::refreshRiskProbabilityForTerrain() {
 
 std::function<double(size_t,const Eigen::Vector3d&)>
 PathManager::probabilityReferenceCallback() const {
-  if (!probabilityRiskMode()) return {};
   const auto snapshot=riskProbabilitySnapshot();
   return [snapshot](size_t index,const Eigen::Vector3d& position) {
     if (!snapshot) throw std::runtime_error("probability environment is unavailable");
@@ -586,7 +557,6 @@ PathManager::probabilityReferenceCallback() const {
 std::function<double(size_t,const Eigen::Vector3d&,const Eigen::Vector3d&,
                      Eigen::Vector3d*,Eigen::Vector3d*)>
 PathManager::probabilityHeadingCallback() const {
-  if (!probabilityRiskMode()) return {};
   const auto snapshot=riskProbabilitySnapshot();
   return [snapshot](size_t index,const Eigen::Vector3d& position,const Eigen::Vector3d& velocity,
                     Eigen::Vector3d* gp,Eigen::Vector3d* gv) {
@@ -600,7 +570,7 @@ PathManager::probabilityHeadingCallback() const {
 }
 
 void PathManager::evaluateProbabilityWire(const mmp_traj_msgs::msg::PolyTraj::ConstSharedPtr& message) {
-  if (!probabilityRiskMode() || !message) return;
+  if (!message) return;
   auto& bridge=*probability_bridge_;
   if (message->drone_id!=bridge.drone_id || message->planner_session_id!=bridge.session) return;
   if (message->trajectory_id<=bridge.invalidated_through_id) return;

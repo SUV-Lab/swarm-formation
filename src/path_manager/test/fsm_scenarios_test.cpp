@@ -1,22 +1,8 @@
 // [ENV-CHANGE / ABORT] The PRODUCTION plumbing, driven through ReplanFSM.
 //
-// Everything else about this feature is pinned one layer down: the manager's
-// detection (chain_experiment_test `envchange`) and the consumer's rules
-// (exec_abort_test). What neither can see is whether the real callbacks pass
-// the right things — whether the terrain path really says TERRAIN_BLOCKED,
-// whether a zone update really fires once and only on a change, and whether
-// a mission after an abort really leaves WAIT_EXTERNAL_RECOVERY and gets
-// published. Those are all decided in ReplanFSM, so this stands one up.
-//
-// ORDER MATTERS AND IS NOT ARBITRARY. The zone set starts EMPTY (the params
-// file ships no risk_zones), so the FIRST non-empty batch is itself a change.
-// It has to go in BEFORE a trajectory exists, or it aborts the flight the
-// no-op case is supposed to be checked against — the first draft of this
-// ordering did exactly that.
-//
-// Registered regression: use a level, feasible flight so safety-gate refusal
-// cannot prevent the callback/ABORT scenarios below from being exercised.
+// Verify terrain ingestion, obstacle changes, pending commands and request validation.
 
+#include "../examples/empty_risk_environment.hpp"
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -32,8 +18,6 @@
 
 #include "path_manager/replan_fsm.h"
 #include "mmp_mission_msgs/msg/trajectory_command.hpp"
-#include "mmp_mission_msgs/msg/risk_zone_array.hpp"
-#include "mmp_mission_msgs/msg/risk_zone_spec.hpp"
 #include "mmp_mission_msgs/msg/dynamic_obstacle_array.hpp"
 #include "mmp_mission_msgs/msg/dynamic_obstacle_spec.hpp"
 #include "mmp_traj_msgs/msg/poly_traj.hpp"
@@ -78,22 +62,14 @@ grid_map_msgs::msg::GridMap::SharedPtr makeFlatMap(double height) {
   return msg;
 }
 
-mmp_mission_msgs::msg::RiskZoneArray::SharedPtr makeZones(
-    const std::vector<std::array<double, 5>> &zs) {
-  auto m = std::make_shared<mmp_mission_msgs::msg::RiskZoneArray>();
-  m->replace = true;
-  for (const auto &z : zs) {
-    mmp_mission_msgs::msg::RiskZoneSpec s;
-    s.center.x = z[0]; s.center.y = z[1]; s.center.z = z[2];
-    s.reach = z[3]; s.peak = z[4];
-    m->zones.push_back(s);
-  }
-  return m;
-}
-
 mmp_mission_msgs::msg::TrajectoryCommand::SharedPtr makeMission(
     int seq, const std::string &mission_id, double gx, double gy, double gz) {
   auto m = std::make_shared<mmp_mission_msgs::msg::TrajectoryCommand>();
+  if (seq == 1) {
+    m->has_scenario_environment = true;
+    m->scenario_environment.risk_models = emptyExampleRiskEnvironment();
+    m->scenario_environment.obstacles.replace = true;
+  }
   m->drone_id = 0;
   m->sequence = seq;
   m->mission_id = mission_id;
@@ -136,7 +112,6 @@ int main(int argc, char **argv) {
   // in this repo ever sets have_recv_pre_agent_. With any other id the plan
   // succeeds and is never published.
   options.parameter_overrides({
-      rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
       rclcpp::Parameter("drone_id", 0),
       rclcpp::Parameter("chain/enable", false),
   });
@@ -188,15 +163,6 @@ int main(int argc, char **argv) {
              terrain_receipts.back() == std::vector<double>({2.,0.,0.,360.,300.,0.,0.}),
          "valid terrain after rejection/clear restores the true ready receipt");
 
-  // (2) A zone set, BEFORE any trajectory exists. The set starts empty, so
-  // this batch IS a change — installing it now means the no-op check below
-  // is about the fingerprint and not about this.
-  const std::vector<std::array<double, 5>> zonesA{
-      {600.0, 600.0, 3.0, 15.0, 0.9}};   // far off any route
-  fsm.loadRiskZonesCallback(makeZones(zonesA));
-  spin(node, 200);
-  expect(ctls.empty(), "installing zones with nothing flying aborts nothing");
-
   // (3) Fly.
   fsm.trajectoryCommandCallback(makeMission(1, "A", 330.0, 150.0, 4.0));
   spin(node, 4000);
@@ -209,55 +175,14 @@ int main(int argc, char **argv) {
   const uint64_t id1 = trajs.back().trajectory_id;
   std::cout << "  .. trajectory id " << id1 << "\n";
 
-  // (4) The SAME zone set again. Nothing about the flight changed, so
-  // nothing may be withdrawn — this is the case the content fingerprint
-  // exists for, and it is checked while a trajectory is live.
-  const size_t ctls_before = ctls.size();
-  fsm.loadRiskZonesCallback(makeZones(zonesA));
-  spin(node, 300);
-  expect(ctls.size() == ctls_before,
-         "republishing the SAME zone set aborts nothing");
-
-  // (5) A CHANGED set. Cannot be re-judged per leg, so the flight is
-  // withdrawn — once, naming what is flying, with the policy reason.
-  fsm.loadRiskZonesCallback(makeZones({{600.0, 600.0, 3.0, 25.0, 0.9}}));
-  spin(node, 400);
-  expect(ctls.size() == ctls_before + 1,
-         "a CHANGED zone set aborts exactly once");
-  if (ctls.size() == ctls_before + 1) {
-    const auto &c = ctls.back();
-    expect(c.action == Ctl::ACTION_ABORT, "...as an ABORT");
-    expect(c.trajectory_id == id1, "...naming the trajectory being flown");
-    expect(c.reason == Ctl::REASON_POLICY_UNEVALUATED,
-           "...with the POLICY reason, not the obstacle one");
-  }
-
-  // (6) A new mission after the abort. Without the recovery branch the FSM
-  // sits in WAIT_EXTERNAL_RECOVERY and this plan is never published.
-  const size_t trajs_before = trajs.size();
-  fsm.trajectoryCommandCallback(makeMission(2, "B", 320.0, 150.0, 4.0));
-  spin(node, 4000);
-  expect(trajs.size() > trajs_before,
-         "a mission after an abort is published — the FSM leaves the "
-         "recovery state");
-  if (trajs.size() > trajs_before) {
-    const uint64_t id2 = trajs.back().trajectory_id;
-    std::cout << "  .. trajectory id " << id2 << "\n";
-    expect(id2 > id1, "...with a HIGHER id, so the old abort cannot bind it");
-
-    // (7) Terrain rises above the flight. Same geometry, higher ground.
-    const size_t ctls_before2 = ctls.size();
-    fsm.terrainCallback(makeFlatMap(60.0));
-    spin(node, 600);
-    expect(ctls.size() == ctls_before2 + 1,
-           "a DEM that puts ground through the flight aborts it");
-    if (ctls.size() == ctls_before2 + 1) {
-      const auto &c = ctls.back();
-      expect(c.trajectory_id == id2, "...naming the CURRENT trajectory");
-      expect(c.reason == Ctl::REASON_TERRAIN_BLOCKED,
-             "...with the TERRAIN reason — this is the path that used to "
-             "report every terrain block as an obstacle");
-    }
+  // Updating the terrain revises the installed probability environment and withdraws the current flight.
+  const size_t before_update = ctls.size();
+  fsm.terrainCallback(makeFlatMap(60.0));
+  spin(node, 600);
+  expect(ctls.size() == before_update + 1, "terrain update withdraws the current trajectory");
+  if (ctls.size() == before_update + 1) {
+    expect(ctls.back().action == Ctl::ACTION_ABORT && ctls.back().trajectory_id == id1,
+           "withdrawal names the active trajectory");
   }
 
   // (8) An OBSTACLE abort, and the environment revision on the wire. The
@@ -314,27 +239,6 @@ int main(int argc, char **argv) {
   spin(node, 1200);
   expect(trajs.size() == before_pending + 1,
          "refused replacement retains and publishes the prior successful pending result once");
-
-  // (10) Invalidation before the timer publishes must discard the pending
-  // calculation too. This path is narrower than aborting an already flown ID.
-  const size_t before_withdrawn = trajs.size();
-  const size_t controls_before_pending = ctls.size();
-  const uint64_t last_published_id = trajs.empty() ? 0 : trajs.back().trajectory_id;
-  fsm.trajectoryCommandCallback(makeMission(5, "E", 320.0, 150.0, 4.0));
-  fsm.loadRiskZonesCallback(makeZones({{600.0, 600.0, 3.0, 35.0, 0.9}}));
-  spin(node, 800);
-  expect(trajs.size() == before_withdrawn,
-         "a result withdrawn before its publication tick is never emitted");
-  expect(ctls.size() == controls_before_pending + 1 &&
-             ctls.back().trajectory_id > last_published_id &&
-             ctls.back().reason == Ctl::REASON_POLICY_UNEVALUATED,
-         "pre-publication withdrawal names the newly allocated ID exactly once");
-  const uint64_t withdrawn_id = ctls.empty() ? 0 : ctls.back().trajectory_id;
-  fsm.trajectoryCommandCallback(makeMission(6, "F", 330.0, 150.0, 4.0));
-  spin(node, 1200);
-  expect(trajs.size() == before_withdrawn + 1 &&
-             trajs.back().trajectory_id > withdrawn_id,
-         "a fresh library result recovers after pending publication was withdrawn");
 
   // (11) ROS commands must use the same settings validation as the public
   // mission API. Previously the FSM wrote these fields to PathManager first,

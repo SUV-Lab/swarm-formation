@@ -16,8 +16,6 @@
 #include "mmp_mission_msgs/msg/trajectory_command.hpp"
 #include "mmp_mission_msgs/msg/dynamic_obstacle_array.hpp"
 #include "mmp_mission_msgs/msg/dynamic_obstacle_spec.hpp"
-#include "mmp_mission_msgs/msg/risk_zone_array.hpp"
-#include "mmp_mission_msgs/msg/risk_zone_spec.hpp"
 #include "path_manager/path_manager.h"
 #include "path_manager/planning_result.h"
 #include "path_manager/start_state.h"
@@ -93,8 +91,6 @@ public:
     // replace=true is the clear (see loadObstaclesCallback).
     void loadObstaclesCallback(
         const mmp_mission_msgs::msg::DynamicObstacleArray::SharedPtr msg);
-    void loadRiskZonesCallback(
-        const mmp_mission_msgs::msg::RiskZoneArray::SharedPtr msg);
     void polyTraj2ROSMsg(mmp_traj_msgs::msg::PolyTraj &msg);
     void globalTraj2ROSMsg(mmp_traj_msgs::msg::PolyTraj &msg);
     // The FSM timer and planning subscriptions share the mutually exclusive
@@ -150,8 +146,6 @@ private:
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr terrain_ready_pub_;
     rclcpp::Subscription<mmp_mission_msgs::msg::DynamicObstacleArray>::SharedPtr
         load_obstacles_sub_;
-    rclcpp::Subscription<mmp_mission_msgs::msg::RiskZoneArray>::SharedPtr
-        load_risk_zones_sub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr waypoint_marker_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
 
@@ -242,12 +236,6 @@ private:
     std::string current_mission_id_;    // Current mission being executed
     std::string next_mission_id_;       // Next mission to execute
     bool is_final_mission_;             // True if no more missions after current
-
-    // Authoritative copy of the risk zones this FSM has accepted from
-    // /mission/risk_zones. RiskZoneArray::replace decides whether an incoming
-    // batch overwrites this set or appends to it; the whole set is then pushed
-    // to PathManager (setRiskZonesRuntime is replace-only by contract).
-    std::vector<RiskZone> active_risk_zones_;
 
     std::shared_ptr<swarm_formation::LogManager> log_manager_;
 };

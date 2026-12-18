@@ -11,6 +11,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -96,6 +97,8 @@ int main(int argc,char** argv) {
   auto node=std::make_shared<rclcpp::Node>("probability_bridge_test",options);
   node->declare_parameter("drone_id",17);
   path_manager::PathManager manager(node,false);
+  const std::string removed_parameter = "manager/risk_model_mode";
+  check(!node->has_parameter(removed_parameter), "planner exposes no risk model selector");
   auto group=node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   manager.setProbabilityCallbackGroup(group);
   rclcpp::executors::SingleThreadedExecutor executor;
@@ -108,9 +111,6 @@ int main(int argc,char** argv) {
         if(message->session_id==manager.riskSessionId()&&message->drone_id==17)
           evaluations.push_back(*message);
       });
-  check(manager.probabilityRiskMode(),"probability model is selected by default");
-  check(node->get_parameter("manager/risk_model_mode").as_string()=="default",
-      "omitted risk_model_mode resolves to default");
   check(!manager.riskProbabilitySnapshot(),"missing environment is not a valid empty environment");
   check(!manager.riskSessionId().empty(),"planner session identity exists");
   check(until(executor,[&]{return trajectory_pub->get_subscription_count()>0;}),
@@ -393,13 +393,24 @@ int main(int argc,char** argv) {
   check(!manager.setScenarioEnvironmentRuntime(scenario,&reason),
       "scenario input cannot use pending-request cancellation as an environment");
   scenario.risk_models.cancel_pending=false;
-  rclcpp::NodeOptions legacy_options;
-  legacy_options.append_parameter_override("manager/risk_model_mode",std::string("legacy"));
-  auto legacy_node=std::make_shared<rclcpp::Node>("scenario_legacy_test",legacy_options);
-  legacy_node->declare_parameter("drone_id",18);
-  path_manager::PathManager legacy(legacy_node,false);
-  check(!legacy.setScenarioEnvironmentRuntime(scenario,&reason)&&reason.find("default")!=std::string::npos,
-      "legacy mode explicitly refuses a default-model unified scenario");
+  const auto rejects_selector = [&](const rclcpp::Node::SharedPtr& configured_node) {
+    configured_node->declare_parameter("drone_id", 18);
+    try {
+      path_manager::PathManager unexpected(configured_node, false);
+    } catch (const std::invalid_argument& error) {
+      return std::string(error.what()).find(removed_parameter) != std::string::npos;
+    }
+    return false;
+  };
+  for (const std::string value : {"default", "legacy", ""}) {
+    rclcpp::NodeOptions supplied;
+    supplied.append_parameter_override(removed_parameter, value);
+    auto configured_node = std::make_shared<rclcpp::Node>("obsolete_override_test", supplied);
+    check(rejects_selector(configured_node), "startup rejects risk model override '" + value + "'");
+  }
+  auto declared_node = std::make_shared<rclcpp::Node>("obsolete_declaration_test");
+  declared_node->declare_parameter(removed_parameter, std::string("default"));
+  check(rejects_selector(declared_node), "startup rejects a predeclared risk model selector");
   manager.setTerrainData(std::make_shared<grid_map_msgs::msg::GridMap>());
   check(!manager.setScenarioEnvironmentRuntime(scenario,&reason),
       "scenario refuses planning before its terrain is ingested");

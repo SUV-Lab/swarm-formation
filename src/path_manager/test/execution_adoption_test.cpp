@@ -2,6 +2,7 @@
 // Numerical/evaluation regressions live in the existing mission/chain tests;
 // this test checks that a candidate does not become execution state merely
 // because it was calculated, and that delayed/replayed adoption is refused.
+#include "empty_risk_fixture.hpp"
 #include "path_manager/mission_planner.h"
 #include "path_manager/path_manager.h"
 #include "path_manager/ros_planning_backend.h"
@@ -141,7 +142,6 @@ std::unique_ptr<pm::RosPlanningBackend> backend(
   runtime.node_name = name;
   runtime.node_options.arguments({"--ros-args", "--params-file", config});
   runtime.node_options.parameter_overrides({
-      rclcpp::Parameter("manager/risk_model_mode", std::string("legacy")),
       rclcpp::Parameter("drone_id", 7),
       rclcpp::Parameter("chain/enable", chain),
       rclcpp::Parameter("chain/segments", 3),
@@ -152,8 +152,8 @@ std::unique_ptr<pm::RosPlanningBackend> backend(
   auto result = pm::makeRosPlanningBackend(std::move(runtime));
   pm::PlanningEnvironment environment;
   environment.terrain = flatTerrain();
-  environment.risk_zones = std::vector<pm::RiskZone>{};
   result->initialize({}, std::move(environment));
+  installEmptyRiskFixture(*result->executionManager());
   return result;
 }
 
