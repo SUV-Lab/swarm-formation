@@ -211,8 +211,7 @@ private:
     FrontEnd front_end_ = FrontEnd::ASTAR;
     int   fm2_coarse_k_ = 4;            // Eikonal grid downsample factor
     size_t fm2_max_cells_ = 8'000'000; // FMM grid cell-count cap (OOM/hang guard)
-    bool  fm2_star_ = true;             // FM2*: cost-to-go heuristic on
-                                        // the FMM queue (same trajectory)
+    bool  fm2_star_ = true;             // FM2*: approximate T+h queue with early stop
     int   fcnx_ = 0, fcny_ = 0, fcnz_ = 0;
     std::vector<float> fm2_T_;          // arrival time / cost-to-go
     std::vector<float> fm2_F_;          // speed map in (0, 1]
@@ -241,12 +240,15 @@ private:
     // Build speed map (ESDF + OR-moat risk) on the coarse grid.
     void fm2BuildSpeedMap();
     // Solve the Eikonal equation rooted at goal_world; fills fm2_T_.
-    void fm2SolveEikonal(const Eigen::Vector3d &goal_world,
+    // Returns true only for a partial field (CPU FM2* stopped at the start).
+    bool fm2SolveEikonal(const Eigen::Vector3d &goal_world,
                          const Eigen::Vector3d &start_world);
     // Extract the geodesic start->goal by descending -∇T. World coords.
     std::vector<Eigen::Vector3d> fm2ExtractGeodesic(
         const Eigen::Vector3d &start_world,
-        const Eigen::Vector3d &goal_world);
+        const Eigen::Vector3d &goal_world, bool *stalled = nullptr,
+        int point_limit = std::numeric_limits<int>::max());
+    bool refineFm2Corridor(std::vector<Eigen::Vector3d> &seed, bool clear);
     // Trilinear sample of fm2_T_ at a world point; +inf if outside/blocked.
     double fm2SampleT(const Eigen::Vector3d &world) const;
     // Debug toggle: when true, astarSearchAndGetSimplePath returns the raw

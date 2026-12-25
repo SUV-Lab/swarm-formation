@@ -4,6 +4,8 @@
 #include "path_planner/fm2_gpu.h"
 #endif
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <functional>
@@ -13,6 +15,10 @@ using namespace std;
 using namespace Eigen;
 
 namespace path_planner { namespace search {
+
+namespace {
+constexpr int kMaxRefinePoints = 2048;
+}
 
 PathSearcher::~PathSearcher() = default;
 
@@ -664,6 +670,7 @@ vector<Vector3d> PathSearcher::astarSearchAndGetSimplePath(const double step_siz
         zone_lexico_hard_ = false;
         const bool lexico = zone_avoid_lexico_ && risk_zones_ &&
                             !risk_zones_->empty() && risk_barrier_ > 0.0;
+        bool partial_field = false;
         if (lexico) {
             zone_soft_override_.assign(risk_zones_->size(), 0);
             zone_hard_mode_ = true;
@@ -819,10 +826,11 @@ vector<Vector3d> PathSearcher::astarSearchAndGetSimplePath(const double step_siz
                     n_soft, risk_zones_->size());
         } else {
             fm2BuildSpeedMap();
-            fm2SolveEikonal(end_pt, start_pt);
+            partial_field = fm2SolveEikonal(end_pt, start_pt);
         }
         auto tf1 = rclcpp::Clock().now();
-        if (fm2_valid_) fm2_path = fm2ExtractGeodesic(start_pt, end_pt);
+        bool stalled = false;
+        if (fm2_valid_) fm2_path = fm2ExtractGeodesic(start_pt, end_pt, &stalled);
         zone_hard_mode_ = false;   // never leak into later consumers
         auto tf2 = rclcpp::Clock().now();
         double fm2_zmin = 1e9, fm2_zmax = -1e9;
@@ -864,7 +872,7 @@ vector<Vector3d> PathSearcher::astarSearchAndGetSimplePath(const double step_siz
         // That ordering matters: while the search still answered a failure
         // with { start, end }, discarding here turned a burrowed detour into
         // a straight segment through the same wall, which is worse.
-        Eigen::Vector3d hit;
+        Eigen::Vector3d hit = Eigen::Vector3d::Zero();
         // RAW SEED: obstacles only. This is the split commit 9895396 made and
         // that the abort merge (86b4eac) undid by accident — mmp_dev branched
         // on 08-13, the split landed on 08-14, so taking "their" side of this
@@ -881,11 +889,29 @@ vector<Vector3d> PathSearcher::astarSearchAndGetSimplePath(const double step_siz
         // so obstacles still refuse at the raw stage. Terrain is judged on the
         // FINAL path at :1443, with the takeoff relief arc.
         //
-        // The refusal here is TERMINAL under the shipped front_end: fm2 —
-        // path_manager.cpp:1424 skips the A* pool allocation in fm2 mode, so
-        // the else-branch below cannot produce a route. That is why the
-        // criterion has to be the one no later stage can fix.
-        if (polylineObstacleClear(fm2_path, &hit)) {
+        bool clear = polylineObstacleClear(fm2_path, &hit);
+        // T+h freezes cells out of arrival-time order. Repeated discrete
+        // recovery can indicate an inaccurate gradient on that partial field.
+        // Bound a single correction to short seeds. Never redo a full solve
+        // or alter a field selected by the multi-pass zone policy.
+        if (partial_field && stalled && fm2_geo_reached_goal_ &&
+            fm2_path.size() <= kMaxRefinePoints) {
+            const bool have_zones = risk_zones_ && !risk_zones_->empty();
+            const bool blocked = !clear && !have_zones &&
+                                 !obstacleBlocked(start_pt) && !obstacleBlocked(end_pt);
+            // Only compare the legacy flat, soft-cost model. For physical
+            // probability, DEM and hard-barrier routes preserve the policy's
+            // original decision, including endpoint exemptions.
+            const bool soft = clear && have_zones && start_pt.z() == end_pt.z() &&
+                risk_alpha_ > 0 && risk_barrier_ == 0 &&
+                !risk_probability_ && !risk_visibility_ && !terrain_height_ && !terrain_hgrad_ &&
+                std::none_of(zone_no_barrier_.begin(), zone_no_barrier_.end(),
+                             [](char exempt) { return exempt != 0; });
+            if (blocked || soft) {
+                clear = refineFm2Corridor(fm2_path, clear);
+            }
+        }
+        if (clear) {
             fm2_done = true;
         } else if (log_manager_) {
             log_manager_->errorf(
@@ -1799,13 +1825,13 @@ void PathSearcher::fm2BuildSpeedMap()
         log_manager_->infof("[ZONE-AVOID] hard-blocked %ld coarse cells", hard_blocked);
 }
 
-void PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
+bool PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
                             const Eigen::Vector3d &start_world)
 {
     // Require the buffer to match the dims exactly — a stale buffer from a
     // previous query with new dims would index out of bounds below.
     const size_t N = (size_t)fcnx_ * fcny_ * fcnz_;
-    if (fm2_F_.empty() || fm2_F_.size() != N) return;
+    if (fm2_F_.empty() || fm2_F_.size() != N) return false;
     const double fine_res = map_resolution_ > 1e-6 ? map_resolution_ : 1.0;
     const double fine_res_z = map_resolution_z_ > 1e-6 ? map_resolution_z_ : fine_res;
     const double cres = fine_res * static_cast<double>(fm2_coarse_k_);
@@ -1817,7 +1843,7 @@ void PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
     int gj = (int)std::floor(rel.y());
     int gk = (int)std::floor(rel.z());
     if (gi < 0 || gi >= fcnx_ || gj < 0 || gj >= fcny_ ||
-        gk < 0 || gk >= fcnz_) return;
+        gk < 0 || gk >= fcnz_) return false;
 
 #ifdef PP_HAVE_CUDA
     // GPU eikonal (Fast Iterative Method): same Godunov as the CPU FMM below,
@@ -1846,7 +1872,7 @@ void PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
         const float inf = std::numeric_limits<float>::infinity();
         for (float &t : fm2_T_) if (t >= 1e17f) t = inf;
         fm2_valid_ = true;
-        return;
+        return false;
       }
     }
 #endif
@@ -1864,13 +1890,9 @@ void PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
     if (fm2_F_[gflat] <= kFMin) fm2_F_[gflat] = 0.5f;
     fm2_T_[gflat] = 0.0f;
 
-    // FM2* causal-domain restriction: the wave terminates once the
-    // start cell is frozen. Only cells on the goal->start corridor are
-    // computed, in correct causal order, so the geodesic is preserved
-    // ("same path" — Valero-Gomez et al.). Without this early stop the
-    // T+h freeze order would corrupt the full field (FMM is order-
-    // dependent: solveQuad reads frozen neighbours). When fm2_star_ is
-    // false (plain FM2) sflat is unused and the wave runs to completion.
+    // The CPU fast mode stops when it freezes the start cell. T+h
+    // changes the upwind neighbours available to solveQuad, so this
+    // corridor is an approximation even with a lower-bound heuristic.
     Eigen::Vector3d srel = (start_world - map_origin_).cwiseQuotient(cellv);
     int si = (int)std::floor(srel.x());
     int sj = (int)std::floor(srel.y());
@@ -1883,48 +1905,47 @@ void PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
     // cell to the start is integral(1/F) ds >= straight-line distance
     // (F <= 1 in free space, F_max = 1 at risk = 0). The Euclidean
     // distance to the start is thus an admissible, consistent lower
-    // bound. It guides the wave toward the start; combined with the
-    // early stop above, the computed corridor T (hence the geodesic) is
-    // the same as plain FM2 while far fewer cells are expanded.
-    auto heur = [&](int flat) -> float {
+    // bound. It guides the wave toward the start.
+    auto heur = [&](int i, int j, int k) -> float {
         if (!fm2_star_) return 0.0f;
-        const int k = flat / (fcnx_ * fcny_);
-        const int r = flat - k * (fcnx_ * fcny_);
-        const int j = r / fcnx_;
-        const int i = r - j * fcnx_;
         const Eigen::Vector3d w = map_origin_ + Eigen::Vector3d(
             (i + 0.5) * cres, (j + 0.5) * cres, (k + 0.5) * cres_z);
         return (float)(w - start_world).norm();
     };
 
-    using HItem = std::pair<float, int>;   // (priority = T + h, flat)
-    std::priority_queue<HItem, std::vector<HItem>, std::greater<HItem>> pq;
-    pq.push({heur(gflat), gflat});
+    // T and the distance heuristic are nonnegative. For nonnegative IEEE
+    // floats the unsigned bits have numeric order. Keep the exact priority
+    // (no quantization) and the same flat-index tie break in one heap key.
+    static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559);
+    const auto queueKey = [](float priority, int flat) {
+        uint32_t bits;
+        std::memcpy(&bits, &priority, sizeof(bits));
+        return (uint64_t{bits} << 32) | static_cast<uint32_t>(flat);
+    };
+    std::priority_queue<uint64_t, std::vector<uint64_t>, std::greater<uint64_t>> pq;
+    pq.push(queueKey(heur(gi, gj, gk), gflat));
 
     // Weighted Godunov upwind solve, shared with the GPU FIM
     // (eikonal_godunov.h): sum_i ((T - m_i)/h_i)^2 = (1/F)^2 with
     // anisotropic spacings (hx = hy = cres, hz = cres_z).
-    auto solveQuad = [&](int i, int j, int k) -> float {
-        const int flat = fm2Flat(i, j, k);
+    auto solveQuad = [&](int flat, int i, int j, int k) -> float {
         const float Fv = fm2_F_[flat];
         const float slow = 1.0f / std::max(Fv, 1e-6f);
-        float m[3] = {kEikInf, kEikInf, kEikInf};
-        auto consider = [&](int ax, int ni, int nj, int nk) {
-            if (ni < 0 || ni >= fcnx_ || nj < 0 || nj >= fcny_ ||
-                nk < 0 || nk >= fcnz_) return;
-            const int nf = fm2Flat(ni, nj, nk);
-            if (frozen[nf]) m[ax] = std::min(m[ax], fm2_T_[nf]);
+        // The centre is in bounds. Each neighbour differs on just one axis.
+        const auto axis = [&](int index, int count, int stride) {
+            float m = kEikInf;
+            if (index > 0 && frozen[flat-stride]) m = std::min(m, fm2_T_[flat-stride]);
+            if (index+1 < count && frozen[flat+stride]) m = std::min(m, fm2_T_[flat+stride]);
+            return m;
         };
-        consider(0, i-1, j, k); consider(0, i+1, j, k);
-        consider(1, i, j-1, k); consider(1, i, j+1, k);
-        consider(2, i, j, k-1); consider(2, i, j, k+1);
-        const float T = eikSolve(m[0], m[1], m[2], (float)cres, (float)cres,
+        const float T = eikSolve(axis(i, fcnx_, 1), axis(j, fcny_, fcnx_),
+                                 axis(k, fcnz_, fcnx_*fcny_), (float)cres, (float)cres,
                                  (float)cres_z, slow);
         return (T >= kEikInf) ? INF : T;
     };
 
     while (!pq.empty()) {
-        auto [t, flat] = pq.top();
+        const int flat = static_cast<uint32_t>(pq.top());
         pq.pop();
         if (frozen[flat]) continue;
         frozen[flat] = 1;
@@ -1947,15 +1968,124 @@ void PathSearcher::fm2SolveEikonal(const Eigen::Vector3d &goal_world,
             // match the GPU semantics (live = F > 0) instead of crawling
             // through at 1/max(F,1e-6) slowness.
             if (fm2_F_[nf] <= 0.0f) continue;
-            const float nt = solveQuad(ni, nj, nk);
+            const float nt = solveQuad(nf, ni, nj, nk);
             if (nt < fm2_T_[nf]) {
                 fm2_T_[nf] = nt;
-                pq.push({nt + heur(nf), nf});
+                pq.push(queueKey(nt + heur(ni, nj, nk), nf));
             }
         }
     }
     fm2_F_[gflat] = cpu_f_orig;  // restore persistent speed buffer
     fm2_valid_ = true;
+    return fm2_star_ && s_in && frozen[sflat];
+}
+
+// One reverse sweep over the cells used by the central-difference gradient
+// (one probe spacing plus one interpolation cell). Do not populate holes or
+// change the speed map. Keep a sparse undo log instead of copying a 3-D grid.
+bool PathSearcher::refineFm2Corridor(std::vector<Eigen::Vector3d> &seed, bool clear)
+{
+    const double h = (map_resolution_ > 1e-6 ? map_resolution_ : 1.) * fm2_coarse_k_;
+    const double hz = map_resolution_z_ > 1e-6 ? map_resolution_z_ * fm2_coarse_k_ : h;
+    const Eigen::Vector3d pitch(h, h, hz);
+    // Match the shortcut's four-interval quadrature. In the flat legacy
+    // model the only costs besides length are risk and altitude deviation.
+    struct Score { double peak = 0., integral = 0., cost = 0.; };
+    const auto score = [&](const std::vector<Eigen::Vector3d> &route) {
+        Score total;
+        for (size_t n = 1; n < route.size(); ++n) {
+            const auto &a = route[n-1], &b = route[n];
+            const double step = (b - a).norm() / 4.;
+            for (int k = 0; k <= 4; ++k) {
+                const Eigen::Vector3d p = a + (k / 4.) * (b - a);
+                const double weight = (k == 0 || k == 4) ? 0.5 * step : step;
+                const double risk = getRiskNorm(p);
+                total.peak = std::max(total.peak, risk);
+                total.integral += weight * risk;
+                total.cost += weight * (1. + risk_alpha_ * risk + altBandCost(p.z()));
+            }
+        }
+        return total;
+    };
+    const Score original = clear ? score(seed) : Score{};
+    if (clear && original.peak == 0.) return true;
+
+    // A cell can be relaxed more than once where the stencils overlap.
+    // Restore changes in reverse order even if candidate extraction throws.
+    struct Rollback {
+        std::vector<float> &field;
+        bool &reached;
+        std::vector<std::pair<int, float>> changes;
+        ~Rollback() {
+            for (auto it = changes.rbegin(); it != changes.rend(); ++it)
+                field[it->first] = it->second;
+            reached = true;  // the seed and every accepted candidate reached the goal
+        }
+    } undo{fm2_T_, fm2_geo_reached_goal_, {}};
+    for (auto it = seed.rbegin(); it != seed.rend(); ++it) {
+        const Eigen::Vector3d c = (*it - map_origin_).cwiseQuotient(pitch);
+        if (!(c.x() >= 0 && c.x() < fcnx_ && c.y() >= 0 && c.y() < fcny_ &&
+              c.z() >= 0 && c.z() < fcnz_)) continue;
+        const auto upper = [](int index, int count) { return index + std::min(2, count - 1 - index); };
+        const int ci = int(c.x()), cj = int(c.y()), ck = int(c.z());
+        for (int k = std::max(0, ck-2); k <= upper(ck, fcnz_); ++k)
+        for (int j = std::max(0, cj-2); j <= upper(cj, fcny_); ++j)
+        for (int i = std::max(0, ci-2); i <= upper(ci, fcnx_); ++i) {
+            const int f = fm2Flat(i, j, k);
+            if (!std::isfinite(fm2_T_[f]) || fm2_F_[f] <= 0.f) continue;
+            const auto axis = [&](int index, int count, int stride) {
+                return std::min(index > 0 ? fm2_T_[f-stride] : kEikInf,
+                                index+1 < count ? fm2_T_[f+stride] : kEikInf);
+            };
+            const float t = eikSolve(axis(i, fcnx_, 1), axis(j, fcny_, fcnx_),
+                                     axis(k, fcnz_, fcnx_*fcny_), h, h, hz,
+                                     1.f / std::max(fm2_F_[f], 1e-6f));
+            if (t < kEikInf && t < fm2_T_[f]) {
+                undo.changes.emplace_back(f, fm2_T_[f]);
+                fm2_T_[f] = t;
+            }
+        }
+    }
+    if (undo.changes.empty()) return clear;
+    auto candidate = fm2ExtractGeodesic(seed.front(), seed.back(), nullptr, kMaxRefinePoints);
+    if (!fm2_geo_reached_goal_ || candidate.size() <= 2) return clear;
+    if (clear) {
+        // Only the level, terrain-free soft-cost case enters this branch.
+        // Remove vertical interpolation drift before rechecking the entire
+        // candidate, including obstacles and the cost of the resulting path.
+        for (auto &p : candidate) p.z() = seed.front().z();
+        const auto next = score(candidate);
+        const auto improves = [](double a, double b) { return a < b * (1. - 1e-6); };
+        if (!improves(next.peak, original.peak) ||
+            !improves(next.integral, original.integral) ||
+            !improves(next.cost, original.cost)) return true;
+        // A lower aggregate can still move a segment deeper into a weaker
+        // zone. Compare the closest point on every segment in unit ellipsoid
+        // coordinates, including crossings between the quadrature samples.
+        for (const auto &zone : *risk_zones_) {
+            if (!(zone.reach > 0.)) continue;
+            const double rz = zone.vertical_reach > 0. ? zone.vertical_reach : zone.reach;
+            const Eigen::Vector3d radius(zone.reach, zone.reach, rz);
+            const auto closest = [&](const std::vector<Eigen::Vector3d> &route) {
+                double minimum = 1.;  // no penetration
+                Eigen::Vector3d a = (route.front() - zone.center).cwiseQuotient(radius);
+                for (size_t i = 1; i < route.size(); ++i) {
+                    const Eigen::Vector3d b = (route[i] - zone.center).cwiseQuotient(radius);
+                    const Eigen::Vector3d d = b - a;
+                    const double length2 = d.squaredNorm();
+                    const double t = length2 > 0. ? std::clamp(-a.dot(d)/length2, 0., 1.) : 0.;
+                    minimum = std::min(minimum, (a + t*d).squaredNorm());
+                    a = b;
+                }
+                return minimum;
+            };
+            if (closest(candidate) < closest(seed)) return true;
+        }
+    }
+    if (!polylineObstacleClear(candidate)) return clear;
+    undo.changes.clear();
+    seed.swap(candidate);
+    return true;
 }
 
 // Trilinear sample of fm2_T_. Values sit at cell centres ((i+0.5)*cres), so we
@@ -1997,8 +2127,9 @@ double PathSearcher::fm2SampleT(const Eigen::Vector3d &world) const
 
 std::vector<Eigen::Vector3d> PathSearcher::fm2ExtractGeodesic(
     const Eigen::Vector3d &start_world,
-    const Eigen::Vector3d &goal_world)
+    const Eigen::Vector3d &goal_world, bool *stalled, int point_limit)
 {
+    if (stalled) *stalled = false;
     std::vector<Eigen::Vector3d> path;
     if (!fm2_valid_) return path;
     // NOTE on sampling: strict-INF sampling near zone-hard cells was tried
@@ -2014,7 +2145,10 @@ std::vector<Eigen::Vector3d> PathSearcher::fm2ExtractGeodesic(
     const double cres_z = fine_res_z * static_cast<double>(fm2_coarse_k_);
     const double step = 0.6 * cres;        // geodesic step length
     const double goal_tol = 1.5 * cres;
-    const int max_iter = (int)((map_size_.norm() / step) * 4.0) + 1000;
+    // Reserve a point for each endpoint. A local refinement has its own
+    // budget even when the grid spans a much larger area than the route.
+    const int max_iter = static_cast<int>(std::min(
+        (map_size_.norm() / step) * 4.0 + 1000., double(point_limit - 2)));
 
     auto gradT = [&](const Eigen::Vector3d &p, Eigen::Vector3d &g) -> bool {
         // Per-axis probe distance = one grid cell of THAT axis, so the fine
@@ -2079,6 +2213,7 @@ std::vector<Eigen::Vector3d> PathSearcher::fm2ExtractGeodesic(
         return q;
     };
 
+    int consecutive_recoveries = 0;
     int n_recover = 0;   // steps that fell back to monotone discrete descent
     int n_grad_fail = 0, n_mono_rej = 0;  // why smooth steps failed (diagnosis)
     // Per-axis-aware step length: -grad(T) carries a z-component comparable to
@@ -2230,6 +2365,11 @@ std::vector<Eigen::Vector3d> PathSearcher::fm2ExtractGeodesic(
                 }
             }
             ++n_recover;
+            // One isolated rejected step is normal. A run spanning more
+            // than the two-cell gradient stencil indicates a sustained stall.
+            if (++consecutive_recoveries >= 3 && stalled) *stalled = true;
+        } else {
+            consecutive_recoveries = 0;
         }
         p = p_next;
         path.push_back(p);

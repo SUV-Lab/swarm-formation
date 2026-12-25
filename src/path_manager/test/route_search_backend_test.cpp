@@ -9,7 +9,9 @@
 #include <path_manager/ros_planning_backend.h>
 #include <path_planner/sdf/distance_field.h>
 #include <rclcpp/rclcpp.hpp>
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -162,6 +164,61 @@ class FlatDistanceField final : public path_planner::sdf::IDistanceField {
   bool hasData() const override { return true; }
   mutable size_t queries{0};
 };
+
+void cpuRefinement() {
+  // Equal visibility gives the same initial speed map. A supplied visibility
+  // model also disables the flat-field correction, giving a control for the
+  // asymmetric case where aggregate risk falls but one zone gets worse.
+  using path_planner::search::PathSearcher;
+  const std::vector<path_planner::search::RiskZoneLite> zones{
+      {{80,120,10}, 40, .9}, {{120,80,10}, 40, .3}};
+  const std::vector<path_planner::search::RiskZoneLite> single{
+      {{100,100,10}, 30, .8}};
+  PathSearcher searcher;
+  searcher.setFrontEnd(PathSearcher::FrontEnd::FM2);
+  searcher.setSDF(nullptr, {0,0,0}, {200,200,20}, 1.);
+  searcher.setFm2CoarseK(4);
+  searcher.setFm2Star(true);
+  searcher.setRiskBarrier(0.);
+  searcher.setRiskAlpha(1.);
+  searcher.setRiskZones(&zones);
+  searcher.setBypassShortcut(true);
+  const auto run = [&] {
+    return searcher.astarSearchAndGetSimplePath(1., {20,20,10}, {180,180,10}, 0);
+  };
+  searcher.setRiskVisibility([](size_t, const Eigen::Vector3d &) { return 1.; });
+  const auto control = run();
+  const auto times = searcher.getFm2T();
+  const auto speed = searcher.getFm2F();
+  searcher.setRiskVisibility({});
+  const auto result = run();
+  check(control.size() > 2 && samePoints(control, result) &&
+            !times.empty() && times == searcher.getFm2T() && speed == searcher.getFm2F(),
+        "rejected refinement preserves the route, arrival times and speeds");
+
+  // A positive control catches accidental disabling of refinement altogether.
+  searcher.setRiskZones(&single);
+  searcher.setRiskAlpha(10.);
+  const auto minDistance = [&](const std::vector<Eigen::Vector3d> &path) {
+    double distance = std::numeric_limits<double>::infinity();
+    for (size_t i = 1; i < path.size(); ++i) {
+      const Eigen::Vector3d offset = single.front().center - path[i-1];
+      const Eigen::Vector3d delta = path[i] - path[i-1];
+      const double length2 = delta.squaredNorm();
+      const double t = length2 > 0. ? std::clamp(offset.dot(delta) / length2, 0., 1.) : 0.;
+      distance = std::min(distance, (offset - t * delta).norm());
+    }
+    return distance;
+  };
+  searcher.setRiskVisibility([](size_t, const Eigen::Vector3d &) { return 1.; });
+  const auto initial = run();
+  const auto initial_times = searcher.getFm2T();
+  searcher.setRiskVisibility({});
+  const auto corrected = run();
+  check(initial.size() > 2 && corrected.size() > 2 && initial_times != searcher.getFm2T() &&
+            minDistance(corrected) > minDistance(initial),
+        "accepted refinement updates arrival times and improves clearance");
+}
 
 void astarIntegration() {
   // Deliberately tiny grid: this exercises real A* pool allocation and route
@@ -423,9 +480,21 @@ void facadeIntegration(const char *config) {
 int main(int argc, char **argv) {
   if (argc != 2) { std::cerr << "usage: route_search_backend_test <optimizer_params.yaml>\n"; return 2; }
   rclcpp::init(argc, argv);
-  try { admission(); astarIntegration(); routeIntegration(argv[1]); facadeIntegration(argv[1]); }
+  try {
+    admission();
+    astarIntegration();
+    routeIntegration(argv[1]);
+    facadeIntegration(argv[1]);
+  }
   catch (const std::exception &e) { check(false, std::string("unexpected exception: ") + e.what()); }
   rclcpp::shutdown();
+  // Select CPU FM2* after the ROS threads have stopped. Only this solver
+  // produces the partial field required for the refinement checks.
+  try {
+    if (setenv("PP_FM2_FORCE_CPU", "1", 1) == 0) cpuRefinement();
+    else check(false, "cannot select the CPU solver for refinement tests");
+  }
+  catch (const std::exception &e) { check(false, std::string("unexpected exception: ") + e.what()); }
   std::cout << (failures ? "FAIL" : "PASS") << ": " << failures << " failed check(s)\n";
   return failures ? 1 : 0;
 }

@@ -33,6 +33,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1180,6 +1181,7 @@ int main(int argc, char **argv)
     const auto clearance = [&](const std::vector<Eigen::Vector3d> &pts,
                                const std::vector<std::pair<Eigen::Vector3d,
                                                            double>> &obs) {
+      if (pts.empty()) return std::numeric_limits<double>::quiet_NaN();
       double worst = 1e9;
       for (const auto &o : obs) {
         for (const auto &q : pts)
@@ -1231,15 +1233,21 @@ int main(int argc, char **argv)
           {grounded(ask, R), R}};
       expect(pm->addDynamicSphere(ask, R) >= 0, "the sphere is registered");
       const bool ok = pm->planGlobalTraj(head(), {goal[0]});
-      const double rc = clearance(pm->lastCommittedRoute(), obs);
-      const double tc = trajClearance(obs);
+      const auto &route = pm->lastCommittedRoute();
       std::cout << "[DYN] one sphere: plan=" << (ok ? 1 : 0)
-                << " route=" << pm->lastCommittedRoute().size()
-                << " route_clearance=" << rc << " traj_clearance=" << tc
-                << "\n";
+                << " route=" << route.size();
+      // A refusal may leave the previous flight in the execution slot.
+      // Only the route and trajectory from this request have a clearance.
+      if (ok) {
+        const double rc = clearance(route, obs);
+        const double tc = trajClearance(obs);
+        std::cout << " route_clearance=" << rc << " traj_clearance=" << tc << "\n";
+        expect(route.size() >= 2 && rc > 0.0, "a committed route clears the obstacle");
+        expect(tc > 0.0, "the flown trajectory clears the obstacle");
+      } else {
+        std::cout << " no new trajectory\n";
+      }
       expect(ok, "a mission with one avoidable obstacle still plans");
-      expect(rc > 0.0, "...and NO committed route vertex is inside it");
-      expect(tc > 0.0, "...nor any point of the flown trajectory");
       pm->clearDynamicObstacles();
     }
 
@@ -1482,7 +1490,7 @@ int main(int argc, char **argv)
       }
       const bool ok = pm->planGlobalTraj(head(), {goal[0]});
       const double rc = clearance(pm->lastCommittedRoute(), obs);
-      const double tc = ok ? trajClearance(obs) : 1e9;
+      const double tc = ok ? trajClearance(obs) : std::numeric_limits<double>::quiet_NaN();
       std::cout << "[DYN] barrier-array(" << obs.size() << "): plan="
                 << (ok ? 1 : 0)
                 << " route=" << pm->lastCommittedRoute().size()
