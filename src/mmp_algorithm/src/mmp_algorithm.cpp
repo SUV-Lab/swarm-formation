@@ -14,12 +14,18 @@ bool finite(Vector3 v) {
   return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-void checkPoint(Vector3 point, const TerrainGrid& grid, ErrorCode code) {
+struct TerrainBounds {
+  explicit TerrainBounds(const TerrainGrid& grid)
+      : center_x(grid.center_x_m), center_y(grid.center_y_m),
+        half_x(0.5 * grid.rows * grid.resolution_m),
+        half_y(0.5 * grid.cols * grid.resolution_m) {}
+  double center_x, center_y, half_x, half_y;
+};
+
+void checkPoint(Vector3 point, const TerrainBounds& bounds, ErrorCode code) {
   if (!finite(point)) throw MMPError(code, "Position must be finite");
-  const double half_x = 0.5 * grid.rows * grid.resolution_m;
-  const double half_y = 0.5 * grid.cols * grid.resolution_m;
-  if (std::abs(point.x - grid.center_x_m) > half_x ||
-      std::abs(point.y - grid.center_y_m) > half_y) {
+  if (std::abs(point.x - bounds.center_x) > bounds.half_x ||
+      std::abs(point.y - bounds.center_y) > bounds.half_y) {
     throw MMPError(code, "Position is outside the supplied terrain");
   }
 }
@@ -42,8 +48,9 @@ void checkContext(const FlightContext& context) {
                    [](float z) { return std::isfinite(z); })) {
     throw MMPError(invalid, "This terrain input requires a finite elevation for every cell");
   }
-  checkPoint(context.start_position_m, g, invalid);
-  for (const auto& wp : context.intermediate_waypoints) checkPoint(wp.position_agl_m, g, invalid);
+  const TerrainBounds bounds(g);
+  checkPoint(context.start_position_m, bounds, invalid);
+  for (const auto& wp : context.intermediate_waypoints) checkPoint(wp.position_agl_m, bounds, invalid);
   if (!finite(context.start_velocity_mps) ||
       (context.start_acceleration_mps2 && !finite(*context.start_acceleration_mps2)) ||
       (context.terminal_velocity_mps && !finite(*context.terminal_velocity_mps)) ||
@@ -116,8 +123,13 @@ Trajectory FlightPath::getTrajectory() && noexcept { return std::move(trajectory
 struct MMPAlgorithm::Impl {
   struct Active {
     Active(const FlightContext& input, const std::string& parameters, std::uint64_t revision)
-        : context(input), planner(parameters, context), revision(revision) {}
-    FlightContext context;
+        : id(input.id), bounds(input.terrain), intermediate_waypoints(input.intermediate_waypoints),
+          reference_time(input.reference_time), planner(parameters, input), revision(revision) {}
+    // Only the hosted planner needs the cell data. Keep the SI bounds for request checks.
+    std::string id;
+    TerrainBounds bounds;
+    std::vector<WayPoint> intermediate_waypoints;
+    std::optional<Clock::time_point> reference_time;
     HostedPlanner planner;
     std::uint64_t revision;
   };
@@ -162,9 +174,9 @@ FlightPath MMPAlgorithm::generateFlightPath(const WayPoint& goal) {
   auto guard = impl_->lock();
   if (!impl_->active) throw MMPError(ErrorCode::not_configured, "Set a flight context first");
   auto& active = *impl_->active;
-  checkPoint(goal.position_agl_m, active.context.terrain, ErrorCode::invalid_request);
+  checkPoint(goal.position_agl_m, active.bounds, ErrorCode::invalid_request);
   try {
-    auto result = active.planner.compute(active.context, goal);
+    auto result = active.planner.compute(goal);
     const double duration = result.trajectory.getTotalDuration();
     if (result.trajectory.getPieceNum() <= 0 || !std::isfinite(duration) || duration <= 0) {
       throw MMPError(ErrorCode::planning_failed, "Planner returned an empty or invalid trajectory");
@@ -174,13 +186,13 @@ FlightPath MMPAlgorithm::generateFlightPath(const WayPoint& goal) {
         throw MMPError(ErrorCode::planning_failed, "Planner returned an invalid polynomial piece");
       }
     }
-    if (active.context.reference_time) absoluteTime(*active.context.reference_time, duration);
+    if (active.reference_time) absoluteTime(*active.reference_time, duration);
     auto data = std::make_shared<Trajectory::Data>(Trajectory::Data{
         std::move(result.trajectory), duration, result.xy_unit_m, result.z_unit_m,
-        active.context.reference_time});
-    auto waypoints = active.context.intermediate_waypoints;
+        active.reference_time});
+    auto waypoints = active.intermediate_waypoints;
     waypoints.push_back(goal);
-    return {active.context.id, active.revision, std::move(waypoints), Trajectory(std::move(data)),
+    return {active.id, active.revision, std::move(waypoints), Trajectory(std::move(data)),
             result.degraded, std::move(result.detail), result.whole_flight_evaluated,
             result.planner_reason};
   } catch (const MMPError&) {

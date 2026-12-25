@@ -125,6 +125,9 @@ class PlanningEnvironmentStore {
     return astar_risks_;
   }
   const std::vector<EnvironmentObstacle> &obstacles() const { return obstacles_; }
+  const std::vector<PendingEnvironmentObstacle> &pendingObstacles() const {
+    return pending_obstacles_;
+  }
   uint64_t zoneGeneration() const { return zone_policy_generation_; }
   uint64_t revision() const {
     return zone_policy_generation_ + terrain_data_.generation + sdf_manager_.revision();
@@ -162,7 +165,6 @@ class PlanningEnvironmentStore {
   TerrainData terrain_data_;
   path_planner::sdf::SDFManager sdf_manager_;
   bool sdf_built_{false};
-  bool terrain_bbox_computed_{false};
   Eigen::Vector3d terrain_bbox_lo_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d terrain_bbox_hi_{Eigen::Vector3d::Zero()};
   std::vector<RiskZone> risk_zones_raw_;

@@ -22,6 +22,10 @@ namespace path_manager
 {
 
     PathManager::PathManager(rclcpp::Node::SharedPtr node, bool attach_visualization)
+        : PathManager(std::move(node), attach_visualization, true) {}
+
+    PathManager::PathManager(rclcpp::Node::SharedPtr node, bool attach_visualization,
+                             bool attach_risk_topics)
         : node_(node),
           max_vel_(-1.0),
           max_acc_(-1.0),
@@ -332,7 +336,7 @@ namespace path_manager
         // masked field as soon as the heightmap is ready.
         environment_ = std::make_unique<PlanningEnvironmentStore>(
             environment_options, log_manager_);
-        initRiskProbabilityBridge();
+        initRiskProbabilityBridge(attach_risk_topics);
         publishEffectiveRiskField();
     }
 
@@ -2068,6 +2072,35 @@ const PathManager::ObstacleMeshInfo& PathManager::meshFor(const std::string& mod
 }
 
 
+
+mmp_mission_msgs::msg::DynamicObstacleArray PathManager::dynamicObstacleSnapshot() const
+{
+    using Spec = mmp_mission_msgs::msg::DynamicObstacleSpec;
+    mmp_mission_msgs::msg::DynamicObstacleArray snapshot;
+    snapshot.replace = true;
+    const auto &installed = environment_->obstacles();
+    const auto &pending = environment_->pendingObstacles();
+    snapshot.obstacles.reserve(installed.size() + pending.size());
+    auto append = [&snapshot](const PendingEnvironmentObstacle &request) {
+        auto &spec = snapshot.obstacles.emplace_back();
+        spec.center.x = request.center.x();
+        spec.center.y = request.center.y();
+        spec.center.z = request.center.z();
+        spec.model = request.model;
+        if (request.is_box) {
+            spec.kind = Spec::KIND_CUBE;
+            spec.size.x = request.size.x();
+            spec.size.y = request.size.y();
+            spec.size.z = request.size.z();
+        } else {
+            spec.kind = Spec::KIND_SPHERE;
+            spec.radius = request.radius;
+        }
+    };
+    for (const auto &obstacle : installed) append(obstacle.authored);
+    for (const auto &request : pending) append(request);
+    return snapshot;
+}
 
 int PathManager::addDynamicSphere(const Eigen::Vector3d &center, double radius,
                                   const std::string &model)

@@ -194,19 +194,33 @@ uint64_t PlanningEnvironmentStore::riskZoneFingerprint() const
     return h;
 }
 
+namespace {
+bool gridShape(const Eigen::Vector3d &extent, double xy, double z, Eigen::Vector3i &shape)
+{
+    if (!(xy > 0.0 && z > 0.0) || !std::isfinite(xy) || !std::isfinite(z)) return false;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double pitch = axis == 2 ? z : xy;
+        const double cells = std::ceil(extent[axis] / pitch);
+        if (!(cells > 0.0 && cells <= std::numeric_limits<int>::max())) return false;
+        shape[axis] = std::max(8, static_cast<int>(cells));
+        // buildEmpty also stores the largest physical extent as a float.
+        if (shape[axis] * pitch > std::numeric_limits<float>::max()) return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool PlanningEnvironmentStore::buildSDFForBounds(const Eigen::Vector3d &lo,
                                     const Eigen::Vector3d &hi)
 {
     const double res = sdf_voxel_size_;
     const double res_z = options_.sdf_voxel_z;
-    Eigen::Vector3d ext = hi - lo;
-    if ((ext.array() <= 0.0).any()) {
-        log_manager_->warnf("buildSDFForBounds: invalid bounds");
+    Eigen::Vector3i shape;
+    if (!gridShape(hi - lo, res, res_z, shape)) {
+        log_manager_->warnf("buildSDFForBounds: invalid or unrepresentable grid");
         return false;
     }
-    int nx = std::max(8, (int)std::ceil(ext.x() / res));
-    int ny = std::max(8, (int)std::ceil(ext.y() / res));
-    int nz = std::max(8, (int)std::ceil(ext.z() / res_z));
+    const int nx = shape.x(), ny = shape.y(), nz = shape.z();
 
     // NOTE: no occupancy grid is materialized. Terrain and static geometry
     // are never voxelised here (see below), so the grid was PROVABLY all-zero
@@ -256,55 +270,6 @@ bool PlanningEnvironmentStore::buildSDFForBounds(const Eigen::Vector3d &lo,
 bool PlanningEnvironmentStore::terrainBounds(Eigen::Vector3d* lo, Eigen::Vector3d* hi)
 {
     if (!terrain_data_.valid) return false;
-    if (terrain_bbox_computed_) {
-        *lo = terrain_bbox_lo_;
-        *hi = terrain_bbox_hi_;
-        return true;
-    }
-
-    // XY: walk the 4 corners of the terrain grid through terrainToWorld to
-    //     get the correct world-frame bounds after the X-mirror / rotation.
-    const int cols = terrain_data_.cols;
-    const int rows = terrain_data_.rows;
-    if (cols <= 0 || rows <= 0) return false;
-
-    std::vector<Eigen::Vector3d> corners = {
-        terrain_data_.terrainToWorld(0,        0,        0.0f),
-        terrain_data_.terrainToWorld(cols - 1, 0,        0.0f),
-        terrain_data_.terrainToWorld(0,        rows - 1, 0.0f),
-        terrain_data_.terrainToWorld(cols - 1, rows - 1, 0.0f),
-    };
-    double min_x = corners[0].x(), max_x = corners[0].x();
-    double min_y = corners[0].y(), max_y = corners[0].y();
-    for (const auto& c : corners) {
-        min_x = std::min(min_x, c.x()); max_x = std::max(max_x, c.x());
-        min_y = std::min(min_y, c.y()); max_y = std::max(max_y, c.y());
-    }
-    // terrainToWorld returns CELL CENTRES, so the corner walk gives a bbox
-    // inset by half a cell on every side vs the true published extent
-    // [origin, origin+length]. Expand by half a cell so the SDF/obstacle
-    // bounds cover the full map footprint — a box or risk zone in the outer
-    // half-cell ring was otherwise clipped out of the built grid.
-    const double half = 0.5 * terrain_data_.resolution;
-    min_x -= half; max_x += half;
-    min_y -= half; max_y += half;
-
-    // Z: scan all elevation samples for the actual peak, add flight headroom.
-    double min_z = std::numeric_limits<double>::infinity();
-    double max_z = -std::numeric_limits<double>::infinity();
-    for (float e : terrain_data_.elevation) {
-        if (!std::isfinite(e)) continue;
-        min_z = std::min(min_z, (double)e);
-        max_z = std::max(max_z, (double)e);
-    }
-    if (!std::isfinite(min_z) || !std::isfinite(max_z)) {
-        min_z = 0.0; max_z = 0.0;
-    }
-    const double z_headroom = 30.0;  // vertical margin above peak for traj room
-
-    terrain_bbox_lo_ = Eigen::Vector3d(min_x, min_y, std::min(0.0, min_z));
-    terrain_bbox_hi_ = Eigen::Vector3d(max_x, max_y, max_z + z_headroom);
-    terrain_bbox_computed_ = true;
     *lo = terrain_bbox_lo_;
     *hi = terrain_bbox_hi_;
     return true;
@@ -367,7 +332,6 @@ TerrainUpdate PlanningEnvironmentStore::ingestTerrain(const grid_map_msgs::msg::
         const uint64_t next_generation = terrain_data_.generation + 1;
         terrain_data_ = TerrainData{};
         terrain_data_.generation = next_generation;
-        terrain_bbox_computed_ = false;
         sdf_built_ = false;
         terrain_frame_id_.clear();
         // Every obstacle patch was tied to the old map/grid (including
@@ -392,16 +356,58 @@ TerrainUpdate PlanningEnvironmentStore::ingestTerrain(const grid_map_msgs::msg::
         return update;
     }
 
-    if (sdf_voxel_size_auto_ && msg->info.resolution > 1e-6) {
-        sdf_voxel_size_ = msg->info.resolution;
-    } else if (sdf_voxel_size_ <= 0.0 && msg->info.resolution > 1e-6) {
-        sdf_voxel_size_ = msg->info.resolution;
-        sdf_voxel_size_auto_ = true;    // keep tracking the DEM cell on re-crop
-        log_manager_->infof("[SDF] xy voxel auto-set to DEM cell: %.3f units",
-                            sdf_voxel_size_);
-    }
-
+    // Compute the candidate bounds before touching the live grid, auto
+    // resolution or deferred obstacles. Reuse the extrema for the alignment
+    // diagnostic and SDF instead of scanning a large DEM twice.
     const auto& elev_data = msg->data[inspection.elevation_layer];
+    TerrainData candidate;
+    candidate.cols = elev_data.layout.dim[0].size;
+    candidate.rows = elev_data.layout.dim[1].size;
+    candidate.resolution = msg->info.resolution;
+    candidate.length_x = msg->info.length_x;
+    candidate.length_y = msg->info.length_y;
+    candidate.origin_x = msg->info.pose.position.x - candidate.length_x / 2.0;
+    candidate.origin_y = msg->info.pose.position.y - candidate.length_y / 2.0;
+    const bool geometry_changed = terrain_data_.valid &&
+        (std::abs(terrain_data_.resolution - candidate.resolution) > 1e-9 ||
+         std::abs(terrain_data_.length_x - candidate.length_x) > 1e-6 ||
+         std::abs(terrain_data_.length_y - candidate.length_y) > 1e-6 ||
+         std::abs(terrain_data_.origin_x - candidate.origin_x) > 1e-6 ||
+         std::abs(terrain_data_.origin_y - candidate.origin_y) > 1e-6);
+    const bool start_auto = !sdf_voxel_size_auto_ && sdf_voxel_size_ <= 0.0 &&
+                            candidate.resolution > 1e-6;
+    const bool track_cell = start_auto || (sdf_voxel_size_auto_ &&
+                            (candidate.resolution > 1e-6 || geometry_changed));
+    const double voxel = track_cell ? candidate.resolution : sdf_voxel_size_;
+
+    // The grid axes are mirrored. Expand the two opposite cell centres
+    // by half a cell so obstacles on the outer half-cell remain in bounds.
+    const double half = 0.5 * candidate.resolution;
+    Eigen::Vector3d lower = candidate.terrainToWorld(candidate.cols-1, candidate.rows-1, 0);
+    Eigen::Vector3d upper = candidate.terrainToWorld(0, 0, 0);
+    lower.head<2>().array() -= half;
+    upper.head<2>().array() += half;
+    float minimum = 0.0f, peak = -std::numeric_limits<float>::infinity();
+    size_t peak_index = 0;
+    const size_t cells = static_cast<size_t>(candidate.cols) * candidate.rows;
+    for (size_t i = 0; i < cells; ++i) {
+        const float e = elev_data.data[i];
+        if (!std::isfinite(e)) continue;
+        minimum = std::min(minimum, e);
+        if (e > peak) { peak = e; peak_index = i; }
+    }
+    lower.z() = minimum;
+    upper.z() = (std::isfinite(peak) ? static_cast<double>(peak) : 0.0) + 30.0;
+    Eigen::Vector3i shape;
+    if (!gridShape(upper - lower, voxel, options_.sdf_voxel_z, shape)) {
+        log_manager_->warnf("[TERRAIN] rejected unrepresentable SDF bounds");
+        return update;
+    }
+    sdf_voxel_size_ = voxel;
+    if (start_auto) {
+        sdf_voxel_size_auto_ = true;
+        log_manager_->infof("[SDF] xy voxel auto-set to DEM cell: %.3f units", voxel);
+    }
 
     // A crop change is not an obstacle-clear command. Within the same map
     // coordinate frame, preserve authored inputs and re-ground them on this
@@ -410,26 +416,15 @@ TerrainUpdate PlanningEnvironmentStore::ingestTerrain(const grid_map_msgs::msg::
     // across an unidentified transform. Publishers which redefine an existing
     // frame name must explicitly clear the world first.
     {
-        const double new_origin_x = msg->info.pose.position.x - msg->info.length_x / 2.0;
-        const double new_origin_y = msg->info.pose.position.y - msg->info.length_y / 2.0;
         const bool frame_changed = terrain_data_.valid &&
             terrain_frame_id_ != msg->header.frame_id;
-        const bool geometry_changed = terrain_data_.valid &&
-            (std::abs(terrain_data_.resolution - msg->info.resolution) > 1e-9 ||
-             std::abs(terrain_data_.length_x - msg->info.length_x) > 1e-6 ||
-             std::abs(terrain_data_.length_y - msg->info.length_y) > 1e-6 ||
-             std::abs(terrain_data_.origin_x - new_origin_x) > 1e-6 ||
-             std::abs(terrain_data_.origin_y - new_origin_y) > 1e-6);
         if (geometry_changed) {
             log_manager_->warnf(
                 "[TERRAIN] map geometry changed (res %.4f->%.4f, origin (%.1f,%.1f)->(%.1f,%.1f)) "
                 "— rebuilding SDF grid and terrain bbox",
                 terrain_data_.resolution, msg->info.resolution,
                 terrain_data_.origin_x, terrain_data_.origin_y,
-                new_origin_x, new_origin_y);
-            if (sdf_voxel_size_auto_) {
-                sdf_voxel_size_ = msg->info.resolution;   // re-track DEM cell
-            }
+                candidate.origin_x, candidate.origin_y);
         }
         if (frame_changed) {
             log_manager_->warnf("[TERRAIN] coordinate frame changed '%s' -> '%s' — "
@@ -445,17 +440,18 @@ TerrainUpdate PlanningEnvironmentStore::ingestTerrain(const grid_map_msgs::msg::
         // The height range can change even if XY geometry did not. Rebuild
         // the derived grid/bounds before replaying the retained raw inputs.
         sdf_built_ = false;
-        terrain_bbox_computed_ = false;
         terrain_frame_id_ = msg->header.frame_id;
     }
 
-    terrain_data_.cols = elev_data.layout.dim[0].size;
-    terrain_data_.rows = elev_data.layout.dim[1].size;
-    terrain_data_.resolution = msg->info.resolution;
-    terrain_data_.length_x = msg->info.length_x;
-    terrain_data_.length_y = msg->info.length_y;
-    terrain_data_.origin_x = msg->info.pose.position.x - msg->info.length_x / 2.0;
-    terrain_data_.origin_y = msg->info.pose.position.y - msg->info.length_y / 2.0;
+    terrain_bbox_lo_ = lower;
+    terrain_bbox_hi_ = upper;
+    terrain_data_.cols = candidate.cols;
+    terrain_data_.rows = candidate.rows;
+    terrain_data_.resolution = candidate.resolution;
+    terrain_data_.length_x = candidate.length_x;
+    terrain_data_.length_y = candidate.length_y;
+    terrain_data_.origin_x = candidate.origin_x;
+    terrain_data_.origin_y = candidate.origin_y;
     terrain_data_.elevation = elev_data.data;
     terrain_data_.valid = true;
     // Invalidate the ELEV-MEMO: a same-geometry re-crop reuses the buffer, so
@@ -483,24 +479,16 @@ TerrainUpdate PlanningEnvironmentStore::ingestTerrain(const grid_map_msgs::msg::
     // neighbours instead (delta up to the full cell-to-cell relief, ~114 m
     // horizontal displacement) — a nonzero delta here means the sampled
     // surface is offset from the rendered terrain.
-    {
-        int pc = -1, pr = -1;
-        float peak = -std::numeric_limits<float>::infinity();
-        for (int c = 0; c < terrain_data_.cols; ++c) {
-            for (int r = 0; r < terrain_data_.rows; ++r) {
-                const float e = terrain_data_.elevation[c * terrain_data_.rows + r];
-                if (std::isfinite(e) && e > peak) { peak = e; pc = c; pr = r; }
-            }
-        }
-        if (pc >= 0) {
-            const Eigen::Vector3d w = terrain_data_.terrainToWorld(pc, pr, peak);
-            const float back = terrain_data_.getElevation(w.x(), w.y());
-            log_manager_->infof(
-                "[TERRAIN-ALIGN] peak cell (c=%d,r=%d) h=%.4f -> world (%.2f,%.2f) "
-                "-> getElevation=%.4f delta=%.4f %s",
-                pc, pr, peak, w.x(), w.y(), back, back - peak,
-                std::abs(back - peak) < 1e-3 ? "(ALIGNED)" : "(MISALIGNED!)");
-        }
+    if (std::isfinite(peak)) {
+        const int pc = static_cast<int>(peak_index / candidate.rows);
+        const int pr = static_cast<int>(peak_index % candidate.rows);
+        const Eigen::Vector3d w = terrain_data_.terrainToWorld(pc, pr, peak);
+        const float back = terrain_data_.getElevation(w.x(), w.y());
+        log_manager_->infof(
+            "[TERRAIN-ALIGN] peak cell (c=%d,r=%d) h=%.4f -> world (%.2f,%.2f) "
+            "-> getElevation=%.4f delta=%.4f %s",
+            pc, pr, peak, w.x(), w.y(), back, back - peak,
+            std::abs(back - peak) < 1e-3 ? "(ALIGNED)" : "(MISALIGNED!)");
     }
 
     update.kind = TerrainUpdateKind::REPLACED;

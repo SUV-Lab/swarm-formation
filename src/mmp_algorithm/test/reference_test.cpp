@@ -93,6 +93,18 @@ void checkExecution(const pm::PathManager& manager, const pm::MissionPlanResult&
   require(rclcpp::ok(), "external call shut down the existing ROS context");
 }
 
+void checkTopics(const rclcpp::Node::SharedPtr& node, bool connected) {
+  // Inspect the live node's own graph rather than relying on DDS discovery
+  // of a short-lived backend after a plan has already completed.
+  const auto graph = node->get_node_graph_interface();
+  const auto pubs = graph->get_publisher_names_and_types_by_node(node->get_name(), node->get_namespace());
+  const auto subs = graph->get_subscriber_names_and_types_by_node(node->get_name(), node->get_namespace());
+  for (const auto* topic : {"/planning/risk_environment", "/planning/trajectory_risk_evaluation"})
+    require((pubs.count(topic) != 0) == connected, std::string("unexpected publisher state: ") + topic);
+  for (const auto* topic : {"/mission/risk_models", "/planning/trajectory"})
+    require((subs.count(topic) != 0) == connected, std::string("unexpected subscription state: ") + topic);
+}
+
 void runReferenceTest(const std::string& parameters) {
   pm::RosPlanningOptions options;
   options.node_name = "mmp_reference_test";
@@ -101,9 +113,20 @@ void runReferenceTest(const std::string& parameters) {
   options.node_options.arguments({"--ros-args", "--params-file", parameters});
   options.node_options.append_parameter_override("chain/enable", false);
   options.node_options.append_parameter_override("transition/enable", false);
+  for (bool visualize : {true, false}) {
+    auto live = pm::makeRosPlanningBackend(options);
+    pm::PlanSettings settings;
+    settings.attach_visualization = visualize;
+    live->initialize(settings, {});
+    checkTopics(live->node(), true);
+  }
+  options.node_name = "mmp_terrain_only_test";
   auto node = std::make_shared<rclcpp::Node>(options.node_name, options.node_options);
   auto backend = pm::makeTerrainOnlyBackend(std::move(node), referenceTerrain(), 100.0, 100.0);
+  checkTopics(backend->node(), false);
   auto manager = backend->executionManager();
+  manager->setProbabilityCallbackGroup(nullptr);
+  checkTopics(backend->node(), false);
   pm::MissionPlanRequest request;
   request.start_altitude = pm::StartAltitude::ABSOLUTE;
   request.head.src = pm::StartStateSource::STATED_VECTOR;

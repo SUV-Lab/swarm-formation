@@ -31,5 +31,8 @@ struct PlanSettings {
   // /planning/front_end_path. ROS backend, terrain/SDF and execution transport
   // still operate; this flag does not request a ROS-free backend.
   bool attach_visualization{true};
+  // Private, value-only callers can keep the environment local. Independent
+  // of RViz: a headless ROS planner still needs the normal mission topics.
+  bool attach_risk_topics{true};
 };
 }  // namespace path_manager

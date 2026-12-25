@@ -100,6 +100,7 @@ struct HostedPlanner::Impl {
   rclcpp::Context::SharedPtr ros = std::make_shared<rclcpp::Context>();
   std::vector<rclcpp::Parameter> parameters;
   FrameScale scale{};
+  path_manager::TerrainGrid terrain;
   path_manager::MissionPlanRequest request_template;
   std::unique_ptr<path_manager::RosPlanningBackend> first_backend;
 
@@ -124,13 +125,14 @@ struct HostedPlanner::Impl {
     scale.xy_m = readScale(*node, "optimization/dynamics_unit_xy_m");
     scale.z_m = readScale(*node, "optimization/dynamics_unit_z_m");
     request_template = baseRequest(context, scale);
-    first_backend = prepare(std::move(node), context);
+    // Units and terrain are fixed for this context. Each backend still gets its own copy.
+    terrain = convertTerrain(context.terrain, scale);
+    first_backend = prepare(std::move(node));
   }
 
   std::unique_ptr<path_manager::RosPlanningBackend> prepare(
-      rclcpp::Node::SharedPtr node, const FlightContext& context) const {
-    auto backend = path_manager::makeTerrainOnlyBackend(std::move(node),
-        convertTerrain(context.terrain, scale), scale.xy_m, scale.z_m);
+      rclcpp::Node::SharedPtr node) const {
+    auto backend = path_manager::makeTerrainOnlyBackend(std::move(node), terrain, scale.xy_m, scale.z_m);
     const auto manager = backend->executionManager();
     requireTerrain(*manager, request_template.head.pos_u);
     for (const auto& waypoint : request_template.waypoints)
@@ -146,14 +148,14 @@ struct HostedPlanner::Impl {
     return backend;
   }
 
-  std::unique_ptr<path_manager::RosPlanningBackend> takeBackend(const FlightContext& context) {
+  std::unique_ptr<path_manager::RosPlanningBackend> takeBackend() {
     if (first_backend) return std::move(first_backend);
     auto options = privateOptions(ros);
     options.parameter_overrides(parameters);
     auto node = std::make_shared<rclcpp::Node>("mmp_algorithm", options);
     node->declare_parameter<double>("optimization/dynamics_unit_xy_m", scale.xy_m);
     node->declare_parameter<double>("optimization/dynamics_unit_z_m", scale.z_m);
-    return prepare(std::move(node), context);
+    return prepare(std::move(node));
   }
 };
 
@@ -162,10 +164,10 @@ HostedPlanner::HostedPlanner(const std::string& parameters_file, const FlightCon
 
 HostedPlanner::~HostedPlanner() = default;
 
-BackendResult HostedPlanner::compute(const FlightContext& context, const WayPoint& goal) {
+BackendResult HostedPlanner::compute(const WayPoint& goal) {
   // A fresh backend for every request isolates even failed computations and
   // solver scratch, without adopting anything into a ROS execution slot.
-  auto backend = impl_->takeBackend(context);
+  auto backend = impl_->takeBackend();
   const auto& scale = impl_->scale;
   auto request = impl_->request_template;
   const auto target = scale.toPlanner(goal.position_agl_m);

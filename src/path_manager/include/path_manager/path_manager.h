@@ -39,6 +39,7 @@
 #include <grid_map_msgs/msg/grid_map.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include <mmp_mission_msgs/msg/dynamic_obstacle_array.hpp>
 #include <mmp_mission_msgs/msg/risk_model_array.hpp>
 #include <mmp_mission_msgs/msg/scenario_environment.hpp>
 #include <mmp_traj_msgs/msg/poly_traj.hpp>
@@ -58,6 +59,7 @@ namespace path_manager
   {
   public:
     PathManager(rclcpp::Node::SharedPtr node, bool attach_visualization = true);
+    PathManager(rclcpp::Node::SharedPtr node, bool attach_visualization, bool attach_risk_topics);
 
     void initOptimizer(bool force_reinit = false);
     bool isOptimizerInitialized() const { return is_optimizer_initialized_ && poly_traj_opt_ != nullptr; }
@@ -419,6 +421,9 @@ namespace path_manager
     int  addDynamicBox(const Eigen::Vector3d& center, const Eigen::Vector3d& size,
                        const std::string& model = "");
     void clearDynamicObstacles();
+    // Complete authored set for the next terrain crop, including requests
+    // accepted before the first DEM. No mutation or ROS publication.
+    mmp_mission_msgs::msg::DynamicObstacleArray dynamicObstacleSnapshot() const;
 
     // [ENV-CHANGE] Sample the remaining execution trajectory against the
     // current occupancy predicate, from t_from seconds after trajectory start
@@ -650,7 +655,7 @@ namespace path_manager
     std::shared_ptr<rclcpp::Node> node_;
     std::unique_ptr<PlanningEnvironmentStore> environment_;
     std::shared_ptr<RiskProbabilityBridge> probability_bridge_;
-    void initRiskProbabilityBridge();
+    void initRiskProbabilityBridge(bool attach_topics);
     void evaluateProbabilityWire(const mmp_traj_msgs::msg::PolyTraj::ConstSharedPtr& message);
     void refreshRiskProbabilityForTerrain();
     bool probabilityRiskReady() const;

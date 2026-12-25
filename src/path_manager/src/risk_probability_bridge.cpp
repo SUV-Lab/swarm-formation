@@ -281,7 +281,7 @@ std::shared_ptr<const risk_model::EnvironmentSnapshot> PathManager::riskProbabil
       ? probability_bridge_->store.snapshot() : nullptr;
 }
 
-void PathManager::initRiskProbabilityBridge() {
+void PathManager::initRiskProbabilityBridge(bool attach_topics) {
   probability_bridge_=std::make_shared<RiskProbabilityBridge>();
   auto& bridge=*probability_bridge_;
   node_->get_parameter("drone_id", bridge.drone_id);
@@ -290,8 +290,6 @@ void PathManager::initRiskProbabilityBridge() {
   session << node_->get_name() << '-' << std::hex << entropy() << entropy()
           << std::chrono::steady_clock::now().time_since_epoch().count();
   bridge.session=session.str();
-  const auto qos=rclcpp::QoS(1).reliable().transient_local();
-  bridge.environment_pub=node_->create_publisher<EnvironmentMessage>("/planning/risk_environment",qos);
   for (const auto& item : std::vector<std::pair<std::string,double>>{
       {"optimization/dynamics_unit_xy_m",100.0}, {"optimization/dynamics_unit_z_m",100.0},
       {"manager/risk_evaluation_max_dt_s",0.1}, {"manager/risk_evaluation_abs_tol",1e-6},
@@ -305,6 +303,11 @@ void PathManager::initRiskProbabilityBridge() {
   const auto samples=node_->get_parameter("manager/risk_evaluation_max_samples").as_int();
   require(samples>0, "risk evaluation maximum samples must be positive");
   bridge.maximum_samples=static_cast<std::size_t>(samples);
+  // Keep validation and the in-process store active, but create no DDS
+  // endpoints for a private planner, even during initial terrain ingestion.
+  if (!attach_topics) return;
+  const auto qos=rclcpp::QoS(1).reliable().transient_local();
+  bridge.environment_pub=node_->create_publisher<EnvironmentMessage>("/planning/risk_environment",qos);
   bridge.evaluation_pub=node_->create_publisher<EvaluationMessage>("/planning/trajectory_risk_evaluation",qos);
   setProbabilityCallbackGroup(nullptr);
   bridge.publishEnvironment(environment_->verticalRatio(),"probability environment not received");
@@ -313,6 +316,7 @@ void PathManager::initRiskProbabilityBridge() {
 
 void PathManager::setProbabilityCallbackGroup(rclcpp::CallbackGroup::SharedPtr group) {
   auto& bridge=*probability_bridge_;
+  if (!bridge.evaluation_pub) return;
   bridge.model_sub.reset();
   bridge.trajectory_sub.reset();
   rclcpp::SubscriptionOptions options;
@@ -570,7 +574,7 @@ PathManager::probabilityHeadingCallback() const {
 }
 
 void PathManager::evaluateProbabilityWire(const mmp_traj_msgs::msg::PolyTraj::ConstSharedPtr& message) {
-  if (!message) return;
+  if (!message || !probability_bridge_->evaluation_pub) return;
   auto& bridge=*probability_bridge_;
   if (message->drone_id!=bridge.drone_id || message->planner_session_id!=bridge.session) return;
   if (message->trajectory_id<=bridge.invalidated_through_id) return;

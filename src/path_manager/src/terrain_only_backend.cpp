@@ -18,6 +18,7 @@ std::unique_ptr<RosPlanningBackend> makeTerrainOnlyBackend(
 
   PlanSettings settings;
   settings.attach_visualization = false;
+  settings.attach_risk_topics = false;
   PlanningEnvironment environment;
   environment.terrain = std::move(terrain);
   environment.dynamic_obstacles.emplace();

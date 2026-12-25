@@ -25,7 +25,7 @@ class HostedPlanner {
  public:
   HostedPlanner(const std::string& parameters_file, const FlightContext& context);
   ~HostedPlanner();
-  BackendResult compute(const FlightContext& context, const WayPoint& goal);
+  BackendResult compute(const WayPoint& goal);
 
  private:
   struct Impl;

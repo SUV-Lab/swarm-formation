@@ -265,6 +265,11 @@ ReplanFSM::ReplanFSM(rclcpp::Node::SharedPtr node)
     terrain_ready_pub_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
         "/planning/terrain_ready", rclcpp::QoS(1).reliable().transient_local());
 
+    // Commands may be incremental. Retain one complete snapshot separately
+    // for late terrain subscribers, only after a command or an actual clear.
+    obstacle_state_pub_ =
+        node_->create_publisher<mmp_mission_msgs::msg::DynamicObstacleArray>(
+            "/planning/obstacles", rclcpp::QoS(1).reliable().transient_local());
     // No separate clear topic: an empty DynamicObstacleArray with replace=true
     // is the clear verb (the /dynamic_obstacles/clear Empty topic was retired).
     load_obstacles_sub_ =
@@ -1031,6 +1036,7 @@ void ReplanFSM::trajectoryCommandCallback(const mmp_mission_msgs::msg::Trajector
             FSM_LOG_ERROR("[SCENARIO] environment rejected: %s",reason.c_str());
             return;
         }
+        obstacle_state_pub_->publish(path_manager_->dynamicObstacleSnapshot());
     }
 
     // Capture the pre-command sequencing state: if the plan below fails or is
@@ -1230,6 +1236,8 @@ void ReplanFSM::terrainCallback(const grid_map_msgs::msg::GridMap::SharedPtr msg
         path_manager_->revalidateAfterEnvChange(
             "a new terrain map",
             path_manager::PathManager::EnvChangeReason::TERRAIN_BLOCKED);
+        if (update.obstacles_cleared)
+            obstacle_state_pub_->publish(path_manager_->dynamicObstacleSnapshot());
         // [TERRAIN-READY] Ingestion receipt for command gating: the panel's
         // Run flow must not race a corridor the planner is still digesting
         // (LoadMap replying only proves the map was PUBLISHED). Latched
@@ -1323,7 +1331,6 @@ void ReplanFSM::loadObstaclesCallback(
     }
     FSM_LOG_INFO("loadObstacles: added=%zu deferred=%zu skipped=%zu (total in msg=%zu)",
                  added, deferred, skipped, msg->obstacles.size());
-
     // [ENV-CHANGE] The world under the flight just changed. EXEC_TRAJ does
     // not replan — it is single-shot and only waits for the stored trajectory
     // to finish — so without this the mission would keep flying a route that
@@ -1352,6 +1359,7 @@ void ReplanFSM::loadObstaclesCallback(
                 t_cur, hit.x(), hit.y(), hit.z());
         }
     }
+    obstacle_state_pub_->publish(path_manager_->dynamicObstacleSnapshot());
 }
 
 }  // namespace path_manager

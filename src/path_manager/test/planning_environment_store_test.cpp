@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
             store.revision() == before_queue && store.obstacles().empty(),
         "deferred input is reported without inventing a live SDF mutation");
   auto map = terrain(2.f);
+  map->data[0].data.push_back(1.e12f);  // Padding beyond the declared cells.
   const auto first = store.ingestTerrain(map);
   check(first.kind == pm::TerrainUpdateKind::REPLACED && !first.obstacles_cleared,
         "first DEM returns an explicit accepted update");
@@ -88,6 +89,16 @@ int main(int argc, char **argv) {
   check(!store.ingestTerrain(malformed).accepted() &&
             store.revision()==valid_revision && store.terrain().getElevation(0,0)==3.f,
         "malformed DEM cannot discard the last accepted field");
+  auto excess_height = terrain(3.f);
+  excess_height->data[0].data[0] = 1e12f;
+  auto excess_width = terrain(3.f, 1e12);
+  for (auto bad : {excess_height, excess_width}) {
+    bad->header.frame_id = "different_frame";
+    check(!store.ingestTerrain(bad).accepted() && store.revision() == valid_revision &&
+              store.terrain().getElevation(0,0) == 3.f &&
+              store.obstacles().size() == 1 && store.distanceField().numActiveObstacles() == 1,
+          "unrepresentable grid preserves the previous map and obstacles");
+  }
   const auto recrop = store.ingestTerrain(terrain(1.f, .5)); finishTerrain(store);
   check(!recrop.obstacles_cleared && recrop.obstacles_requeued &&
             store.obstacles().size()==1 && store.distanceField().numActiveObstacles()==1 &&

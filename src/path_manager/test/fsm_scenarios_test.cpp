@@ -106,7 +106,8 @@ int main(int argc, char **argv) {
   // therefore rides the params file / NodeOptions, and nothing is set after
   // construction — those reads happen once, in the ctor.
   rclcpp::NodeOptions options;
-  options.arguments({"--ros-args", "--params-file", argv[1]});
+  options.arguments({"--ros-args", "--params-file", argv[1],
+                     "-r", "/planning/obstacles:=/fsm_scenarios/obstacles"});
   // drone_id MUST be 0: SEQUENTIAL_START is gated on
   // drone_id_ <= 0 || (drone_id_ >= 1 && have_recv_pre_agent_), and nothing
   // in this repo ever sets have_recv_pre_agent_. With any other id the plan
@@ -119,6 +120,11 @@ int main(int argc, char **argv) {
   path_manager::ReplanFSM fsm(node);
 
   auto qos = rclcpp::QoS(5).reliable().transient_local();
+  using Obstacles = mmp_mission_msgs::msg::DynamicObstacleArray;
+  std::vector<Obstacles> snapshots;
+  auto obstacle_sub = node->create_subscription<Obstacles>(
+      "/planning/obstacles", qos,
+      [&snapshots](Obstacles::SharedPtr m) { snapshots.push_back(*m); });
   std::vector<Traj> trajs;
   std::vector<Ctl> ctls;
   std::vector<std::vector<double>> terrain_receipts;
@@ -163,9 +169,12 @@ int main(int argc, char **argv) {
              terrain_receipts.back() == std::vector<double>({2.,0.,0.,360.,300.,0.,0.}),
          "valid terrain after rejection/clear restores the true ready receipt");
 
+  expect(snapshots.empty(), "startup without obstacles publishes no synthetic clear");
   // (3) Fly.
   fsm.trajectoryCommandCallback(makeMission(1, "A", 330.0, 150.0, 4.0));
   spin(node, 4000);
+  expect(snapshots.size() == 1 && snapshots[0].replace && snapshots[0].obstacles.empty(),
+         "an accepted whole scenario publishes its empty obstacle replacement once");
   expect(!trajs.empty(), "the mission is planned AND published");
   if (trajs.empty()) {
     std::cout << "FAIL: " << ++g_failed << " failed check(s)\n";
@@ -303,6 +312,40 @@ int main(int argc, char **argv) {
   expect(retained.trajectory_id == changed.trajectory_id + 1 &&
              same_polynomial(retained, changed),
          "omitted ROS settings retain both previously accepted overrides");
+
+  // A late terrain subscriber must see both accepted batches, never just the
+  // last Append and never a rejected obstacle. Start with an installed box.
+  auto batch = std::make_shared<Obstacles>();
+  batch->replace = true;
+  auto &box = batch->obstacles.emplace_back();
+  box.kind = box.KIND_CUBE;
+  box.center.x = 12.; box.center.y = 40.; box.center.z = 9.;
+  box.size.x = 2.; box.size.y = 3.; box.size.z = 4.;
+  box.model = "car";
+  fsm.loadObstaclesCallback(batch);
+  auto extra = std::make_shared<Obstacles>();
+  auto &sphere = extra->obstacles.emplace_back();
+  sphere.kind = sphere.KIND_SPHERE;
+  sphere.center.x = 16.; sphere.center.y = 20.; sphere.center.z = 7.;
+  sphere.radius = 1.;
+  extra->obstacles.emplace_back().radius = -1.;
+  fsm.loadObstaclesCallback(extra);
+  Obstacles::SharedPtr latest;
+  auto late_sub = node->create_subscription<Obstacles>(
+      "/planning/obstacles", rclcpp::QoS(1).reliable().transient_local(),
+      [&latest](Obstacles::SharedPtr m) { latest = m; });
+  spin(node, 300);
+  expect(latest && latest->replace && latest->obstacles.size() == 2 &&
+             latest->obstacles[0] == batch->obstacles[0] &&
+             latest->obstacles[1] == extra->obstacles[0],
+         "late subscriber receives complete authored obstacle state after Append");
+  fsm.terrainCallback(std::make_shared<grid_map_msgs::msg::GridMap>());
+  spin(node, 200);
+  expect(latest && latest->replace && latest->obstacles.empty(),
+         "world clear removes retained obstacles");
+  fsm.loadObstaclesCallback(batch);
+  spin(node, 200);
+  expect(latest && *latest == *batch, "pending obstacle is visible before a new map loads");
 
   rclcpp::shutdown();
   if (g_failed == 0) { std::cout << "PASS: 0 failed check(s)\n"; return 0; }

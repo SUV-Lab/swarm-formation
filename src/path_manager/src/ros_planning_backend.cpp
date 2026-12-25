@@ -97,7 +97,8 @@ void RosPlanningBackend::initialize(PlanSettings settings, PlanningEnvironment e
   declare_once("enable_lbfgs_detail_logs", false);
   node_->get_parameter("drone_id", drone_id_);
 
-  manager_ = std::make_shared<PathManager>(node_, settings.attach_visualization);
+  manager_ = std::make_shared<PathManager>(node_, settings.attach_visualization,
+                                           settings.attach_risk_topics);
   declare_once("chain/enable", false);
   declare_once("chain/segments", 3);
   declare_once("chain/inherit_route", true);

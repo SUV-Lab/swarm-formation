@@ -146,6 +146,8 @@ private:
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr terrain_ready_pub_;
     rclcpp::Subscription<mmp_mission_msgs::msg::DynamicObstacleArray>::SharedPtr
         load_obstacles_sub_;
+    rclcpp::Publisher<mmp_mission_msgs::msg::DynamicObstacleArray>::SharedPtr
+        obstacle_state_pub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr waypoint_marker_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
 
