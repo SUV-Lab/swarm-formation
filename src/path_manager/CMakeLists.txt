@@ -132,25 +132,12 @@ ament_target_dependencies(${PROJECT_NAME}_lib
   ${PATH_MANAGER_DEPENDENCIES}
 )
 
-# Link path_planner_sdf (CPU ESDF library installed by the path_planner package).
-# OpenMP is required because the SDF library uses parallel EDT sweeps.
-get_filename_component(PATH_PLANNER_PREFIX
-    "${path_planner_DIR}/../../.." ABSOLUTE)
-find_library(PATH_PLANNER_SDF_LIB
-    NAMES path_planner_sdf
-    HINTS "${PATH_PLANNER_PREFIX}/lib"
-    REQUIRED)
-message(STATUS "path_manager: linking ${PATH_PLANNER_SDF_LIB}")
-
+# Target names survive relocation of the installed SDK. path_planner
+# exports its SDF target and the OpenMP dependency.
+target_link_libraries(${PROJECT_NAME}_lib path_planner::path_planner_sdf)
 find_package(OpenMP)
-# Plain signature (ament_target_dependencies uses plain style, so mixing
-# keyword would break). OpenMP compile/link flags are attached as raw flags
-# instead of the imported target to avoid leaking the target into our
-# ament export set (downstream packages should not need find_package(OpenMP)).
-target_link_libraries(${PROJECT_NAME}_lib ${PATH_PLANNER_SDF_LIB})
 if(OpenMP_CXX_FOUND)
-  target_compile_options(${PROJECT_NAME}_lib PRIVATE ${OpenMP_CXX_FLAGS})
-  target_link_libraries(${PROJECT_NAME}_lib ${OpenMP_CXX_LIBRARIES})
+  target_link_libraries(${PROJECT_NAME}_lib OpenMP::OpenMP_CXX)
 endif()
 
 target_include_directories(${PROJECT_NAME}_lib PUBLIC
@@ -323,6 +310,8 @@ target_compile_features(mission_geometry_test PRIVATE cxx_std_17)
 
 add_executable(route_postprocessing_test
   test/route_postprocessing_test.cpp src/route_postprocessing.cpp)
+get_filename_component(PATH_PLANNER_PREFIX
+    "${path_planner_DIR}/../../.." ABSOLUTE)
 target_include_directories(route_postprocessing_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${PATH_PLANNER_PREFIX}/include)
