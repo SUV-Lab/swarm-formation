@@ -2211,10 +2211,12 @@ bool PathManager::captureLegPolicySnapshot(size_t leg, uint64_t search_serial,
     const int pass = zoneAvoidPassNow();
     const auto &nb = last_search_policy_.endpoint_exempt;
     const auto &so = last_search_policy_.soft_override;
+    // An attested empty policy and missing metadata are different. Even
+    // with zero zones, a per-leg record must belong to this invocation.
     const bool ok =
-        (environment_->riskZones().empty() || (last_search_policy_measured_ &&
-          last_search_policy_.identity.leg == leg &&
-          last_search_policy_.identity.search_serial == search_serial)) &&
+        last_search_policy_measured_ &&
+        last_search_policy_.identity.leg == leg &&
+        last_search_policy_.identity.search_serial == search_serial &&
         zone_policy_epoch_generation_ == environment_->zoneGeneration();
     if (!ok) {
         if (log_manager_)
