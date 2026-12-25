@@ -8,10 +8,12 @@
 #include "path_planner/eikonal_godunov.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <queue>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -58,6 +60,39 @@ static std::vector<float> cpuFMM(const std::vector<float>& F,
     }
   }
   return T;
+}
+
+// Compare to serial solves *after* the workers join, so the first concurrent
+// call can grow the cache. Subsequent iterations exercise buffer reuse.
+static bool concurrentSolves(int rightX, int rightY) {
+  constexpr int nz = 12;
+  std::atomic<int> ready{0}, failures{0};
+  std::vector<float> left, right;
+  auto run = [&](int nx, int ny, int x, std::vector<float>& first, bool concurrent) {
+    const std::vector<float> speed(nx * ny * nz, x == 0 ? 1.0f : 0.5f);
+    std::vector<float> output(speed.size());
+    if (concurrent) {
+      ++ready;
+      while (ready.load() != 2) std::this_thread::yield();
+    }
+    for (int i = 0; i < (concurrent ? 10 : 1); ++i) {
+      if (!path_planner::fm2EikonalGPU(speed.data(), nx, ny, nz, 1, 1, 1,
+                                       x, 0, 0, output.data()) || output[x] != 0.0f) {
+        ++failures;
+      } else if (concurrent && i == 0) {
+        first = output;
+      } else if (output != first) {
+        ++failures;
+      }
+    }
+  };
+  std::thread other([&] { run(64, 64, 0, left, true); });
+  run(rightX, rightY, rightX - 1, right, true);
+  other.join();
+  run(64, 64, 0, left, false);
+  run(rightX, rightY, rightX - 1, right, false);
+  printf("[concurrent 64x64 vs %dx%d] failed=%d/22\n", rightX, rightY, failures.load());
+  return failures.load() == 0;
 }
 
 int main() {
@@ -134,6 +169,8 @@ int main() {
   for (long c = 0; c < N; ++c)
     maxabsA = std::max(maxabsA, (double)std::fabs(Tg[c] - Tc[c]));
   printf("[aniso hz=0.1h] max|GPU-CPU|=%.4f\n", maxabsA);
+  // The larger problem exceeds the 128 x 128 x 16 capacity above.
+  if (!concurrentSolves(64, 64) || !concurrentSolves(160, 144)) return 1;
 
   // ---- case 3: real k=1 scale (3410x3410x40 = 466M cells), GPU timing ----
   // The CPU FMM took ~192 s on this size; confirm the GPU solves it, and

@@ -28,6 +28,8 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 namespace path_planner {
 
@@ -146,47 +148,56 @@ __global__ void refreshKernel(float* Tread, const float* T,
 // Process-lifetime device-buffer cache. cudaMalloc/cudaFree are
 // device-synchronizing, so paying six of each per replan was avoidable
 // setup latency; buffers grow monotonically and the driver reclaims them at
-// process exit. The FM2 front-end calls this from a single planning thread.
+// process exit. A solve must own its device buffers until the final copy.
 struct DeviceBufs {
+  std::mutex mutex;
   float *F = nullptr, *T = nullptr, *Tread = nullptr;
   char *ba = nullptr, *bn = nullptr;
   int *changed = nullptr;
   long capN = 0, capNB = 0;
 };
-DeviceBufs g_bufs;
 
-bool ensureDeviceBufs(long N, long NB) {
-  if (N > g_bufs.capN) {
-    cudaFree(g_bufs.F); cudaFree(g_bufs.T); cudaFree(g_bufs.Tread);
-    g_bufs.F = g_bufs.T = g_bufs.Tread = nullptr;
-    g_bufs.capN = 0;
-    if (cudaMalloc(&g_bufs.F, N * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&g_bufs.T, N * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&g_bufs.Tread, N * sizeof(float)) != cudaSuccess) {
+DeviceBufs& buffersForDevice(int device) {
+  // Map entries remain stable after insertion. Release the registry lock
+  // before waiting for a particular GPU so different devices can overlap.
+  static std::mutex registry_mutex;
+  static std::map<int, DeviceBufs> devices;
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  return devices[device];
+}
+
+bool ensureDeviceBufs(DeviceBufs& buffers, long N, long NB) {
+  if (N > buffers.capN) {
+    cudaFree(buffers.F); cudaFree(buffers.T); cudaFree(buffers.Tread);
+    buffers.F = buffers.T = buffers.Tread = nullptr;
+    buffers.capN = 0;
+    if (cudaMalloc(&buffers.F, N * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&buffers.T, N * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&buffers.Tread, N * sizeof(float)) != cudaSuccess) {
       cudaGetLastError();
-      cudaFree(g_bufs.F); cudaFree(g_bufs.T); cudaFree(g_bufs.Tread);
-      g_bufs.F = g_bufs.T = g_bufs.Tread = nullptr;
+      cudaFree(buffers.F); cudaFree(buffers.T); cudaFree(buffers.Tread);
+      buffers.F = buffers.T = buffers.Tread = nullptr;
       return false;
     }
-    g_bufs.capN = N;
+    buffers.capN = N;
   }
-  if (NB > g_bufs.capNB) {
-    cudaFree(g_bufs.ba); cudaFree(g_bufs.bn);
-    g_bufs.ba = g_bufs.bn = nullptr;
-    g_bufs.capNB = 0;
-    if (cudaMalloc(&g_bufs.ba, NB) != cudaSuccess ||
-        cudaMalloc(&g_bufs.bn, NB) != cudaSuccess) {
+  if (NB > buffers.capNB) {
+    cudaFree(buffers.ba); cudaFree(buffers.bn);
+    buffers.ba = buffers.bn = nullptr;
+    buffers.capNB = 0;
+    if (cudaMalloc(&buffers.ba, NB) != cudaSuccess ||
+        cudaMalloc(&buffers.bn, NB) != cudaSuccess) {
       cudaGetLastError();
-      cudaFree(g_bufs.ba); cudaFree(g_bufs.bn);
-      g_bufs.ba = g_bufs.bn = nullptr;
+      cudaFree(buffers.ba); cudaFree(buffers.bn);
+      buffers.ba = buffers.bn = nullptr;
       return false;
     }
-    g_bufs.capNB = NB;
+    buffers.capNB = NB;
   }
-  if (!g_bufs.changed &&
-      cudaMalloc(&g_bufs.changed, sizeof(int)) != cudaSuccess) {
+  if (!buffers.changed &&
+      cudaMalloc(&buffers.changed, sizeof(int)) != cudaSuccess) {
     cudaGetLastError();
-    g_bufs.changed = nullptr;
+    buffers.changed = nullptr;
     return false;
   }
   return true;
@@ -216,13 +227,17 @@ bool fm2EikonalGPU(const float* F, int nx, int ny, int nz,
   const int GX = (nx + TS - 1) / TS, GY = (ny + TS - 1) / TS, GZ = (nz + TS - 1) / TS;
   const long NB = (long)GX * GY * GZ;
 
-  if (!ensureDeviceBufs(N, NB)) return false;
-  float* d_F = g_bufs.F;
-  float* d_T = g_bufs.T;
-  float* d_Tread = g_bufs.Tread;  // frozen per-round snapshot of d_T (halo reads)
-  char*  d_ba = g_bufs.ba;
-  char*  d_bn = g_bufs.bn;
-  int*   d_changed = g_bufs.changed;
+  int device;
+  PP_CK(cudaGetDevice(&device));
+  auto& buffers = buffersForDevice(device);
+  std::lock_guard<std::mutex> lock(buffers.mutex);
+  if (!ensureDeviceBufs(buffers, N, NB)) return false;
+  float* d_F = buffers.F;
+  float* d_T = buffers.T;
+  float* d_Tread = buffers.Tread;  // frozen per-round snapshot of d_T (halo reads)
+  char*  d_ba = buffers.ba;
+  char*  d_bn = buffers.bn;
+  int*   d_changed = buffers.changed;
 
   PP_CK(cudaMemcpy(d_F, F, N * sizeof(float), cudaMemcpyHostToDevice));
 

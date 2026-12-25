@@ -119,8 +119,9 @@ target_link_libraries(sdf_dynamic_test PRIVATE ${PROJECT_NAME}_sdf)
 
 # fm2_gpu_test : standalone GPU eikonal correctness/perf check (CUDA only)
 if(PP_HAVE_CUDA)
+  find_package(Threads REQUIRED)
   add_executable(fm2_gpu_test src/fm2_gpu_test.cpp)
-  target_link_libraries(fm2_gpu_test ${PROJECT_NAME}_lib)
+  target_link_libraries(fm2_gpu_test ${PROJECT_NAME}_lib Threads::Threads)
   install(TARGETS fm2_gpu_test DESTINATION lib/${PROJECT_NAME})
 endif()
 
