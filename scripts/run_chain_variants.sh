@@ -7,7 +7,8 @@
 # binary actually accepts, which is how a new variant silently stopped being
 # run before.
 #
-#   ./run_chain_variants.sh [workspace] [outdir]
+#   ./run_chain_variants.sh [workspace] [output-root]
+# Every invocation prints its own output directory under output-root.
 # No `set -u`: the ROS setup scripts read unbound variables by design and
 # would abort the run before a single variant started.
 #
@@ -22,8 +23,7 @@ if [ -z "$WS" ] || [ ! -d "$WS/src" ]; then
   WS=$(cd "$(dirname "$0")/../../.." && pwd)
   [ -d "$WS/src" ] || WS=/ws
 fi
-OUT=${2:-/tmp/chain_variants}
-SRC=$WS/src/mmp_path_planning
+OUT_ROOT=${2:-/tmp/chain_variants}
 # The binary is supplied by CMake ($<TARGET_FILE:...>) so the sweep runs the
 # artefact of the tree ctest was invoked in. It used to be hardcoded to
 # $WS/install, which meant a ctest run over ANY other build tree silently
@@ -37,6 +37,7 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
   chain_use_workspace_setup=1
 fi
 [ -x "$BIN" ] || { echo "ABORT: test binary not found: $BIN" >&2; exit 2; }
+[[ "$BIN" = /* ]] || BIN=$PWD/$BIN
 echo "binary: $BIN"
 CFG=src/mmp_path_planning/src/path_manager/config/optimizer_params.yaml
 
@@ -46,11 +47,21 @@ if [ "$chain_use_workspace_setup" -eq 1 ]; then
   source "$WS/install/setup.bash"
 fi
 cd "$WS" || exit 1
+SRC=$PWD/src/mmp_path_planning
 
-rm -rf "$OUT"; mkdir -p "$OUT"
+# The caller can pass an existing folder, even the workspace. Never clear it
+# or overwrite logs from another (possibly concurrent) sweep.
+[[ "$OUT_ROOT" = /* ]] || OUT_ROOT=$PWD/$OUT_ROOT
+mkdir -p -- "$OUT_ROOT" || exit 2
+OUT=$(mktemp -d -- "$OUT_ROOT/run.XXXXXXXXXX") || exit 2
+echo "output: $OUT"
+set -o pipefail
 grep -oE 'if \(v == "[a-z0-9_]+"\)' \
   "$SRC/src/path_manager/test/chain_experiment_test.cpp" |
-  sed 's/.*"\(.*\)".*/\1/' | sort -u > "$OUT/variants.txt"
+  sed 's/.*"\(.*\)".*/\1/' | sort -u > "$OUT/variants.txt" || {
+    echo "ABORT: could not extract variants from $SRC" >&2
+    exit 2
+  }
 total=$(grep -c . "$OUT/variants.txt")
 echo "$total variants"
 # Zero variants used to be a PASS: the tally ended with pass=0, total=0 and
@@ -78,5 +89,5 @@ while read -r v; do
 done < "$OUT/variants.txt"
 
 pass=$(grep -c '^PASS' "$OUT/tally.txt")
-echo "DONE $pass/$total" | tee -a "$OUT/tally.txt"
+echo "DONE $pass/$total" | tee -a "$OUT/tally.txt" || exit 2
 [ "$pass" = "$total" ]
